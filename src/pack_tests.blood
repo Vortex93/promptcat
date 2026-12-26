@@ -1,0 +1,21 @@
+namespace promptcat
+
+test "Pack includes deployment examples but not live environment files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let deploy = tmp.join("deploy")?
+        std.sys.Fs.make_dir_all(deploy)?
+        let included = ["Caddyfile", "Caddyfile.example", "Caddyfile.public", "Caddyfile.vpn.snippet",
+            "public.env.example", "vpn.env.sample", ".env.example", "compose.public.yml", "README.md"]
+        for name in included { std.sys.write_text("$deploy/$name", "example\n")? }
+        std.sys.write_text("$deploy/.env", "SECRET=private\n")?
+        std.sys.write_text("$deploy/public.env", "SECRET=private\n")?
+        provide { std.sys.Stdio.Capture } {
+            run_archive(test_pack_options(tmp.path()))?
+        }
+        let entries = read_test_zip(tmp.join("archive.zip")?)?
+        for name in included { assert entries.get("deploy/$name")? == "example\n" }
+        assert !entries.contains("deploy/.env") && !entries.contains("deploy/public.env")
+    }
+}

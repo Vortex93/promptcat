@@ -11,8 +11,8 @@
 It is designed for the common workflow of collecting a focused slice of a repository and pasting it into ChatGPT, Claude, Copilot Chat, or another LLM without manually opening and copying files one by one.
 
 ```text
-<<<FILE: "cmd/promptcat/promptcat.go">>>
-package main
+<<<FILE: "src/main.blood">>>
+namespace promptcat
 ...
 <<<END FILE>>>
 ```
@@ -30,99 +30,48 @@ package main
 
 ## Installation
 
-`promptcat` currently installs from source with Go.
+Promptcat is written in [Blood](https://github.com/anomalyco/blood). Install the
+[0.0.23 toolchain](https://github.com/anomalyco/blood/releases/tag/v0.0.23) pinned in
+`package.blood` and put `blood` on your `PATH`. Linux needs Clang 16 or newer;
+on macOS use Xcode Command Line Tools. If Clang isn't on `PATH`, set `BLOOD_CC`
+to its absolute path. Windows builds use Blood's experimental
+[Windows toolchain](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md).
 
-Requirements:
-- Go `1.27` or newer
-
-### Windows
-
-PowerShell:
-
-```powershell
-go install github.com/Vortex93/promptcat/cmd/promptcat@latest
-promptcat --version
-```
-
-If `promptcat` is not found, add `$(go env GOPATH)\bin` to your `PATH`.
-The default location is usually `%USERPROFILE%\go\bin`.
-
-Current terminal session:
-
-```powershell
-$env:Path += ";$(go env GOPATH)\bin"
-```
-
-### macOS
-
-```bash
-go install github.com/Vortex93/promptcat/cmd/promptcat@latest
-promptcat --version
-```
-
-If `promptcat` is not found, add `$(go env GOPATH)/bin` to your `PATH`.
-The default location is usually `~/go/bin`.
-
-Current terminal session:
-
-```bash
-export PATH="$(go env GOPATH)/bin:$PATH"
-```
-
-### Linux
-
-```bash
-go install github.com/Vortex93/promptcat/cmd/promptcat@latest
-promptcat --version
-```
-
-If `promptcat` is not found, add `$(go env GOPATH)/bin` to your `PATH`.
-The default location is usually `~/go/bin`.
-
-Current terminal session:
-
-```bash
-export PATH="$(go env GOPATH)/bin:$PATH"
-```
+`archive` in TAR mode uses `tar` with `--zstd` support and `zstd`. `pack` writes
+ZIP files directly. Install Git for repository exports and `curl` for `update`.
 
 ### Build From a Clone
 
 ```bash
 git clone https://github.com/Vortex93/promptcat.git
 cd promptcat
-go test ./...
+blood build --release -o promptcat
+./promptcat --version
 ```
 
-On macOS and Linux, install this checkout using Bash and Go:
+On macOS and Linux, install from a checkout using Bash:
 
 ```bash
 ./install.sh
 ```
 
-The script runs `go install ./cmd/promptcat`, matching `mise run install`. It
-honors `GOBIN` (or defaults to `$(go env GOPATH)/bin`) and works from any working
-directory. Add the installation directory to your `PATH` if needed.
-
-Build the binary locally into `bin/`:
-
-macOS and Linux:
-
-```bash
-go build -o bin/promptcat ./cmd/promptcat
-```
+This installs to `~/.local/bin` by default. To choose another prefix, run
+`PREFIX=/some/path ./install.sh` and add `/some/path/bin` to your `PATH`.
+The installer works from any directory. Go, Bun and mise are not required.
 
 Windows:
 
 ```powershell
-go build -o bin/promptcat.exe ./cmd/promptcat
+blood build --release -o promptcat.exe
+.\promptcat.exe --version
 ```
 
 ## Quick Start
 
-Collect all Go files under `cmd/`:
+Collect all Blood files under `src/`:
 
 ```bash
-promptcat "cmd/**/*.go"
+promptcat "src/**/*.blood"
 ```
 
 Collect only Go and Markdown files while ignoring noisy directories:
@@ -212,9 +161,8 @@ one skipped path, not all their files.
 `.zip` output path or an existing output directory. A directory uses the selected
 folder's name for the ZIP; relative outputs are resolved inside that folder. A
 successful export replaces an existing output file; a failed ZIP export leaves it
-unchanged. It uses Go's standard-library ZIP writer, so creating or
-extracting this format does not need `tar` or `zstd`. TAR/Zstandard workflows
-use the same file selection rules but keep their output formats.
+unchanged. The ZIP writer is built into Promptcat; `pack` needs neither an
+external archiver nor Python. Python 3 is only needed to run the extracted navigator.
 
 The default archive selection includes Caddyfiles and environment templates such as
 `public.env.example` and `vpn.env.sample`, but not live `.env` or `public.env`
@@ -252,16 +200,13 @@ lines and 16,000 output characters. Explicit line ranges, `--source-lines N`, an
 `--max-chars N` can expand those bounds; long search lines are marked previews.
 Continuation/truncation notices go to stderr, leaving JSON stdout parseable.
 
-ChatGPT ZIP exports follow symbolic links by default, including targets outside
-the selected folder, while keeping the link's original relative path. Linked
-files are stored as regular files. Directory cycles and broken links are skipped
-with warnings; directory exclusions and size limits still apply. Review linked
-targets before sharing an archive, since they may contain private files.
+Like all archive modes, ZIP exports skip symbolic links, including links to
+directories. Linked targets outside the selected folder are not included.
 
 The preset keeps existing patterns, directory exclusions, `--exclude-repo`, and the
 1 MiB default per-file limit. It records oversized, binary, and non-UTF-8 matching
-files as skipped rather than silently decoding or altering them. Ignored folders
-and unmatched paths are described by selection rules, not individually enumerated.
+files as skipped rather than silently decoding or altering them. Pruned directories
+are recorded once, without enumerating their contents.
 Unreadable selected sources fail the export. Each validated source is written
 directly to the temporary ZIP without a staged disk copy; only generated
 metadata is staged. A failed ZIP write leaves an existing destination intact.
@@ -361,7 +306,7 @@ Notes:
 - `--max-size` accepts bytes or suffixes such as `KB`, `MB`, `GB`, `KiB`, and `MiB`
 - Binary files are skipped automatically
 - Symbolic links are skipped automatically
-- Directory traversal is unsorted internally, then results are sorted once for deterministic output
+- Glob results are sorted for deterministic output
 - Files stream serially to preserve deterministic output and immediate error handling
 - `auto` cannot be combined with explicit file paths or glob patterns
 - `update` downloads the matching release archive, verifies its checksum, and replaces the current executable
@@ -369,7 +314,7 @@ Notes:
 
 ### Auto Mode
 
-`promptcat auto` detects mixed projects and selects source files, relevant manifests/configuration, root documentation, and GitHub Actions workflows. It supports Go; JavaScript, TypeScript, React, Vue, Svelte, Angular, Astro, and Nuxt; Python; Rust; Java and Kotlin; C#; Ruby; PHP; Swift; Dart/Flutter; Elixir; shell; Docker/Compose; and Terraform/HCL.
+`promptcat auto` detects mixed projects and selects source files, relevant manifests/configuration, root documentation, and GitHub Actions workflows. It supports Blood; Go; JavaScript, TypeScript, React, Vue, Svelte, Angular, Astro, and Nuxt; Python; Rust; Java and Kotlin; C#; Ruby; PHP; Swift; Dart/Flutter; Elixir; shell; Docker/Compose; and Terraform/HCL.
 
 Auto mode skips lockfiles and common generated or dependency folders including `.git`, `node_modules`, `vendor`, `.venv`, `venv`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`, `.pixi`, `dist`, `build`, `coverage`, `target`, `.next`, `.nuxt`, `.svelte-kit`, and `.cache`. Use `--include`, `--exclude`, `--ignore-dir`, or `--max-size` to narrow its selection further.
 
@@ -414,36 +359,64 @@ Each file is wrapped in markers:
 
 This makes the output easy to paste into prompts and easy for downstream tooling to split or parse again later.
 
+## Benchmarks
+
+On Linux x86-64 (AMD Ryzen 9 5900X), the Blood 0.0.23 release build ran
+`auto` 2.69× faster than the previous Go 1.27.0 build and used 81% less peak
+memory. Both executables reported `promptcat 0.1.8 (dev)`.
+
+| Workload | Go time | Blood time | Speedup | Go peak RSS | Blood peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Startup (`--version`) | 1.86 ms | 0.63 ms | 2.98× | 11.27 MiB | 2.52 MiB |
+| Promptcat's 34 source files (`*.blood`) | 3.15 ms | 1.18 ms | 2.68× | 11.85 MiB | 3.25 MiB |
+| Single 8 MiB text file | 17.42 ms | 2.20 ms | 7.91× | 11.47 MiB | 3.18 MiB |
+| Recursive glob (`**/*.go`) | 19.49 ms | 7.12 ms | 2.74× | 18.08 MiB | 3.00 MiB |
+| `auto` | 16.34 ms | 6.07 ms | 2.69× | 16.06 MiB | 3.08 MiB |
+| `pack` (ZIP) | 60.23 ms | 42.02 ms | 1.43× | 18.75 MiB | 5.35 MiB |
+| `archive` (TAR.ZST) | 41.30 ms | 25.98 ms | 1.59× | 16.82 MiB | 10.39 MiB |
+
+The last four workloads used a Git repository with 500 generated Go files
+(2.09 MB across 25 directories) and a `go.mod`. Each build ran four warmups
+per workload, then 30 timed runs with alternating execution order, a warm
+filesystem cache and stdout redirected to `/dev/null`. Times are medians;
+speedups use unrounded values. Peak RSS is the median of 10 separate runs
+measured with `/usr/bin/time`.
+
+| Output size | Go | Blood |
+| --- | ---: | ---: |
+| Installed executable | 11.52 MB | 1.49 MB |
+| Executable after stripping both builds | 7.80 MB | 1.49 MB |
+| Generated ZIP | 513 KB | 489 KB |
+
+Formatted text, the TAR's `export.txt` and all 501 original files in the ZIP
+matched byte for byte. The ZIPs differed in JSON formatting and the embedded
+navigator, which now recognizes Blood source and tests.
+
 ## Development
 
-The repository includes a small `mise.toml` for local workflows.
-Multi-step workflows run through ZX scripts in `scripts/`.
+Run the native tests and the Python integration checks (including the embedded
+navigator) from the checkout. The latter build a temporary executable unless
+`PROMPTCAT_BIN` points to a binary you want to test. Install Git, tar and zstd
+for all archive checks.
+
+```bash
+blood check
+blood test
+python3 -m unittest discover -s tests -p '*_test.py'
+```
+
+Optional mise tasks use Bun and ZX for build and release automation:
 
 ```bash
 mise run setup
 mise run build
 mise run test
 mise run install
-mise run release VERSION=0.1.8
 ```
 
-Direct Go commands work as well:
-
-```bash
-go build ./cmd/promptcat
-go test ./...
-go install ./cmd/promptcat
-```
-
-`mise run build` uses `default.pgo` automatically when that profile is present; otherwise it builds without PGO. It creates native and opposite-platform binaries; release builds use Go's `-pgo=auto` mode.
-
-Regenerate the project profile from the representative small-file benchmark:
-
-```bash
-go test ./cmd/promptcat -cpuprofile=default.pgo -run '^$' -bench '^BenchmarkStreamFilesSmallFiles$' -benchtime=5s
-```
-
-Continuous integration runs the build and test workflow on Windows, macOS, and Linux.
+`mise run build` writes a native release executable to `bin/`. CI tests Linux,
+macOS and Windows. The release workflow builds each platform on its own runner,
+cross-compiling the Intel Mac binary on Apple Silicon.
 
 To publish a new GitHub release, push a semantic version tag:
 

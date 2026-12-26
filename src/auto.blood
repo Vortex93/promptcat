@@ -1,0 +1,73 @@
+namespace promptcat
+
+priv fn auto_source(name: str, suffix: str) -> bool {
+    // Each source extension activates its own stack, except Angular templates
+    // and styles. Configs either activate the stack or are source files too.
+    match suffix {
+        ".blood" | ".go" | ".cjs" | ".js" | ".jsx" | ".mjs" | ".cts" | ".mts" | ".ts" | ".tsx" |
+        ".vue" | ".svelte" | ".astro" | ".py" | ".pyi" | ".rs" | ".java" | ".kt" | ".kts" |
+        ".cs" | ".csproj" | ".sln" | ".rb" | ".php" | ".swift" | ".dart" | ".ex" | ".exs" |
+        ".bash" | ".fish" | ".sh" | ".zsh" | ".hcl" | ".tf" => true,
+        _ => match name {
+            "go.mod" | "go.work" | "package.json" | "tsconfig.json" | "angular.json" |
+            "pyproject.toml" | "requirements.txt" | "cargo.toml" | "build.gradle" | "pom.xml" |
+            "settings.gradle" | "global.json" | "gemfile" | "composer.json" | "pubspec.yaml" |
+            "dockerfile" | "docker-compose.yml" | "docker-compose.yaml" | "compose.yml" | "compose.yaml" => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn auto_common(path: str, name: str) -> bool {
+    if !path.contains("/") {
+        return name.starts_with("readme") || name.starts_with("contributing") || name.starts_with("license") ||
+            name == ".gitignore" || name == "taskfile.yml" || name == "taskfile.yaml"
+    }
+    path.starts_with(".github/workflows/") && (path.ends_with(".yaml") || path.ends_with(".yml"))
+}
+
+priv fn angular_dependency(data: [u8]) -> bool fails { std.json.Bad } {
+    let package = std.json.Cursor.new(data)
+    let found = false
+    while package.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !key.eq_ignore_ascii_case("dependencies") && !key.eq_ignore_ascii_case("devDependencies") { continue }
+        let deps = field.value
+        if deps.kind()? is .Null { continue }
+        while deps.next_field()? is .Some(dep) {
+            if !(dep.value.kind()? is .Null) { let _ = dep.value.as_str_raw()? }
+            if dep.key_str()?.eq_ignore_ascii_case("@angular/core") { found = true }
+        }
+    }
+    found && package.at_end()
+}
+
+priv fn angular_package(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read(path) else { return false }
+    angular_dependency(data) ?? false
+}
+
+fn auto_files(ignored: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let skip: Vec<str> = [
+        ".astro", ".blood", ".cache", ".git", ".next", ".nuxt", ".svelte-kit", ".turbo", "bin", "build",
+        "coverage", "dist", "node_modules", "out", "storybook-static", "target", "vendor", ".venv", "venv",
+        "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".pixi", ".nox",
+    ]
+    for dir in ignored { skip.push(dir.clone()) }
+    let selected = Vec.new<str>()
+    let templates = Vec.new<str>()
+    let angular = false
+    walk_sources(".", skip, []) { move path, leaf =>
+        let name = std.text.lower(leaf)
+        let suffix = ext(name)
+        if name == "angular.json" || (!angular && name == "package.json" && angular_package(path)) { angular = true }
+        if auto_source(name, suffix) || auto_common(path, name) {
+            selected.push(move path)
+        } else if suffix == ".scss" || suffix == ".html" {
+            templates.push(move path)
+        }
+    }?
+    if angular { selected.append_move(move templates) }
+    selected.sort()
+    selected
+}

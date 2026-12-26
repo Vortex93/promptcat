@@ -1,0 +1,4 @@
+namespace promptcat
+
+const VERSION: str = "0.1.8"
+const BUILD_DATE: str = "dev"

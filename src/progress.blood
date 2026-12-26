@@ -1,0 +1,91 @@
+namespace promptcat
+
+struct PackProgress {
+    started: u64
+    interactive: bool
+    color: bool
+    operation: str = "Creating archive"
+    total: u64 = 0
+    completed: u64 = 0
+    visible: bool = false
+}
+
+fn PackProgress.new(detailed: bool) -> PackProgress needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let interactive = !detailed && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2) && (std.sys.Env.var("TERM") ?? "") != "dumb"
+    let color = interactive && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    let started = std.sys.Clock.now()
+    if interactive { std.sys.Stdio.eprintln("Promptcat · Packing project\n") }
+    PackProgress { started, interactive, color }
+}
+
+const CLEAR_LINE: str = "\r\x1b[2K"
+
+// A lost terminal should stop redraws, not interrupt an archive in progress.
+fn PackProgress.redraw(mut p: PackProgress, line: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_err_bytes_no_sigpipe(line)).is_err() {
+        p.interactive = false
+        p.color = false
+    }
+}
+
+fn PackProgress.draw(mut p: PackProgress) needs { std.sys.Stdio } {
+    if !p.interactive { return }
+    let percent = if p.total == 0 { 0 } else { p.completed * 100 / p.total }
+    let filled = if p.total == 0 { 0 } else { p.completed * 30 / p.total }
+    let bar = std.text.repeat("█", filled)
+    if p.color { bar = "\x1b[32m$bar\x1b[0m" }
+    bar.push(std.text.repeat("░", 30 - filled))
+    let pad = if percent < 10 { "  " } else if percent < 100 { " " } else { "" }
+    p.redraw("$CLEAR_LINE${p.operation}...  $bar $pad$percent%  ${p.completed} / ${p.total} files")
+    p.visible = p.interactive
+}
+
+fn PackProgress.start(mut p: PackProgress, total: u64) needs { std.sys.Stdio } {
+    p.total = total
+    p.draw()
+}
+
+fn PackProgress.update(mut p: PackProgress) needs { std.sys.Stdio } {
+    if p.completed < p.total {
+        p.completed += 1
+        p.draw()
+    }
+}
+
+fn PackProgress.set_operation(mut p: PackProgress, operation: str) needs { std.sys.Stdio } {
+    if operation != p.operation {
+        p.operation = operation.clone()
+        p.draw()
+    }
+}
+
+fn PackProgress.clear(mut p: PackProgress) needs { std.sys.Stdio } {
+    if p.visible {
+        p.redraw(CLEAR_LINE)
+        p.visible = false
+    }
+}
+
+fn pack_size(size: u64) -> str {
+    if size < 1000 { return "$size B" }
+    if size < 1000000 { return "${std.text.fmt_f64_fixed_ties_even(size.to_f64() / 1000.0, 1)} KB" }
+    "${std.text.fmt_f64_fixed_ties_even(size.to_f64() / 1000000.0, 1)} MB"
+}
+
+fn pack_output_path(path: str) -> str needs { std.sys.Env } {
+    if std.sys.home_dir() is .Some(home) {
+        let relative = std.path.relative(home, path)
+        if relative != ".." && !relative.starts_with("../") && !std.path.is_abs(relative) {
+            return std.path.join("~", relative)
+        }
+    }
+    path.clone()
+}
+
+fn PackProgress.summary(mut p: PackProgress, files: u64, skipped: u64, size: u64, path: str)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    p.clear()
+    let check = if p.color { "\x1b[32m✓\x1b[0m" } else { "✓" }
+    let seconds = std.text.fmt_f64_fixed_ties_even((std.sys.Clock.now() - p.started).to_f64() / 1000000000.0, 1)
+    std.sys.Stdio.eprintln("$check Archive created successfully!\n\n  Files:      $files\n  Skipped:    $skipped paths\n  Size:       ${pack_size(size)}\n  Duration:   ${seconds}s\n  Output:     ${pack_output_path(path)}")
+}

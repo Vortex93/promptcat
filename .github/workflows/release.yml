@@ -10,56 +10,26 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
-
-      - name: Run tests
-        run: go test ./...
-
-      - name: Smoke test help output
-        run: go run ./cmd/promptcat --help
+    uses: ./.github/workflows/ci.yml
 
   build:
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - goos: linux
-            goarch: amd64
-            archive: tar.gz
-          - goos: linux
-            goarch: arm64
-            archive: tar.gz
-          - goos: darwin
-            goarch: amd64
-            archive: tar.gz
-          - goos: darwin
-            goarch: arm64
-            archive: tar.gz
-          - goos: windows
-            goarch: amd64
-            archive: zip
+          - { runner: ubuntu-latest, target: linux-x64, platform: linux_amd64 }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64, platform: linux_arm64 }
+          - { runner: macos-latest, target: macos-x64, platform: darwin_amd64 }
+          - { runner: macos-latest, target: macos-arm64, platform: darwin_arm64 }
+          - { runner: windows-latest, target: windows-x64, platform: windows_amd64 }
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
+      - uses: ./.github/actions/setup-blood
 
       - name: Build release archive
         shell: bash
@@ -68,34 +38,28 @@ jobs:
 
           VERSION="${GITHUB_REF_NAME#v}"
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          TARGET="promptcat_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          TARGET="promptcat_${VERSION}_${{ matrix.platform }}"
           STAGING_DIR="dist/${TARGET}"
           BINARY_NAME="promptcat"
 
-          if [ "${{ matrix.goos }}" = "windows" ]; then
+          if [ "$RUNNER_OS" = "Windows" ]; then
             BINARY_NAME="promptcat.exe"
           fi
 
           mkdir -p "$STAGING_DIR"
 
-          GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" CGO_ENABLED=0 \
-            go build -trimpath \
-              -pgo=auto \
-              -ldflags="-s -w -X main.version=${VERSION} -X main.buildDate=${BUILD_DATE}" \
-              -o "$STAGING_DIR/$BINARY_NAME" \
-              ./cmd/promptcat
+          printf 'namespace promptcat\nconst VERSION: str = "%s"\nconst BUILD_DATE: str = "%s"\n' "$VERSION" "$BUILD_DATE" > src/version.blood
+          BLOOD_CPU=generic blood build --release --target '${{ matrix.target }}' -o "$STAGING_DIR/$BINARY_NAME"
 
           cp README.md LICENSE "$STAGING_DIR/"
 
-          if [ "${{ matrix.goos }}" = "linux" ] && [ "${{ matrix.goarch }}" = "amd64" ]; then
+          if [ '${{ matrix.target }}' != macos-x64 ]; then
             "$STAGING_DIR/$BINARY_NAME" --version
           fi
 
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            (
-              cd dist
-              zip -rq "${TARGET}.zip" "${TARGET}"
-            )
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            (cd dist && 7z a -tzip "${TARGET}.zip" "${TARGET}")
           else
             tar -C dist -czf "dist/${TARGET}.tar.gz" "${TARGET}"
           fi
@@ -103,7 +67,7 @@ jobs:
       - name: Upload release artifact
         uses: actions/upload-artifact@v6
         with:
-          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: release-${{ matrix.platform }}
           path: |
             dist/*.tar.gz
             dist/*.zip

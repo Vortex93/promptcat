@@ -1,0 +1,68 @@
+namespace promptcat
+
+fn copy_text(data: [u8]) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let backends: Vec<str> = match std.os.target() {
+        .MacOs => ["pbcopy"],
+        .Windows => ["clip"],
+        _ => ["wl-copy", "xclip", "xsel", "pbcopy"],
+    }
+    send_clipboard(backends, data, "")?
+}
+
+fn copy_file(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let full = absolute(path)?
+    match std.os.target() {
+        .MacOs => send_clipboard(["osascript"], "", full)?,
+        .Windows => send_clipboard(["powershell", "pwsh"], "", full)?,
+        _ => {
+            let uri = "file://"
+            std.enc.push_percent(mut uri, full, .Path)
+            uri.push("\n")
+            send_clipboard(["wl-copy", "xclip", "xsel"], uri, full)?
+        },
+    }
+}
+
+// Never interpolate a user-controlled filename as PowerShell source.
+fn powershell_path(path: str) -> str {
+    let encoded = std.enc.base64_str(path, .Standard)
+    "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$encoded')))"
+}
+
+fn clipboard_args(backend: str, file: str) -> Vec<str> {
+    match backend {
+        "wl-copy" if !file.is_empty() => ["--type", "text/uri-list"],
+        "xclip" if !file.is_empty() => ["-selection", "clipboard", "-t", "text/uri-list"],
+        "xclip" => ["-selection", "clipboard"],
+        "xsel" => ["--clipboard", "--input"],
+        "osascript" => ["-e", "on run argv\nset the clipboard to POSIX file (item 1 of argv)\nend run", file.clone()],
+        "powershell" | "pwsh" => ["-NoProfile", "-Command", "Set-Clipboard -LiteralPath ${powershell_path(file)} -ErrorAction Stop"],
+        _ => [],
+    }
+}
+
+fn run_clipboard(cmd: std.sys.Command, data: [u8]) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    // Clipboard servers may fork and keep inherited output descriptors open.
+    let child = std.sys.spawn_io(cmd, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped())?
+    let written = try child.write_all(data)
+    let status = std.sys.IoChild.close_exit(move child)?
+    written.is_ok() && status == .Code(0)
+}
+
+fn send_clipboard(backends: [str], data: [u8], file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let attempted: Vec<str> = []
+    for backend in backends {
+        let .Some(program) = std.sys.which(backend, .BinaryOnly) else { continue }
+        let cmd = std.sys.command(program)
+        cmd.args = clipboard_args(backend, file)
+        if run_clipboard(cmd, data) ?? false { return }
+        attempted.push(backend.clone())
+    }
+    if attempted.is_empty() {
+        if !file.is_empty() { fail Problem { message: "no supported file clipboard command found" } }
+        fail Problem { message: "no supported clipboard command found (tried wl-copy, xclip, xsel, pbcopy, and clip)" }
+    }
+    let kind = if file.is_empty() { "clipboard" } else { "file clipboard" }
+    let names = std.text.join(attempted, " ")
+    fail Problem { message: "$kind command failed (tried [$names])" }
+}

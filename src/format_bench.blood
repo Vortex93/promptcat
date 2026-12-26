@@ -1,0 +1,32 @@
+namespace promptcat
+
+pub fn bench_escape_content(mut b: std.perf.Bencher) -> u64 {
+    let data = std.bytes.Bytes.with_capacity(CHUNK)
+    for _ in 0..4096 { data.push_str("source line\n") }
+    let out = std.bytes.Bytes.with_capacity(CHUNK)
+    let total = 0u64
+    while b.step() {
+        let state = Content {}
+        out.clear()
+        let _ = escape_chunk(mut state, data, true, mut out)
+        total = total + out.len().black_box()
+    }
+    total
+}
+
+pub fn bench_stream_small_files(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let paths: Vec<str> = []
+        for i in 0..1000 {
+            let path = "file-$i.blood"
+            if (try std.sys.write_text(path, "namespace example\nfn value() -> u64 { 42 }\n")).is_err() { return 0 }
+            paths.push(move path)
+        }
+        let total = 0u64
+        while b.step() {
+            let n = format_files("", paths, Options {}, { data => total = total + data.len() }) ?? 0
+            assert n == paths.len()
+        }
+        total
+    }
+}

@@ -1,0 +1,153 @@
+namespace promptcat
+
+fn archive_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+fn archive_path(root: str, output: str, zip: bool) -> str
+    needs { std.sys.Env } fails { Problem } {
+    let flavor = std.path.host_flavor()
+    if output.is_empty() {
+        return std.path.join(root, if zip { "archive.zip" } else { "archive.tar.zst" })
+    }
+    if output == "~" || output.starts_with("~/") || output.starts_with("~\\") {
+        let .Some(home) = std.sys.home_dir() else {
+            fail Problem { message: "resolve archive output home directory: home directory is not set" }
+        }
+        let start = loop (i: u64 = 1) {
+            if i == output.len() || (output.byte(i) != 47 && output.byte(i) != 92) { break i }
+            continue(i + 1)
+        }
+        let expanded = std.path.join_in(flavor, home, output[start..].clone())
+        return std.path.join_in(flavor, root, expanded)
+    }
+    std.path.join_in(flavor, root, output)
+}
+
+fn resolve_archive_output(root: str, output: str, zip: bool) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let path = absolute(archive_path(root, output, zip)?)?
+    if !zip { return path }
+
+    let directory = try { archive_stat(path)?.kind is .Dir } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        _ => ?,
+    }
+    if directory {
+        let .Some(project) = std.path.file_name_view_in(flavor, root) else {
+            fail Problem { message: "cannot derive an archive name from a filesystem root; provide a ZIP filename" }
+        }
+        path = std.path.join(path, "$project.zip")
+    }
+    if ext(path) != ".zip" {
+        fail Problem { message: "archive --chatgpt output must be a .zip file or existing directory" }
+    }
+    let valid = try { std.sys.Fs.lstat(path)?.kind is .File } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true,
+        _ => ?,
+    }
+    if !valid { fail Problem { message: "ZIP output must be a regular file or an existing directory" } }
+    let parent = std.path.parent_in(flavor, path) ?? "."
+    if !(archive_stat(parent)?.kind is .Dir) { fail Problem { message: "archive output parent is not a directory" } }
+    path
+}
+
+fn run_archive(opts: Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+    fails { Problem, std.sys.IoError } {
+    let progress = PackProgress.new(!opts.zip || opts.explain || opts.verbose)
+    let input = if opts.inputs.len() == 1 { opts.inputs[0].clone() } else { "." }
+    if !(archive_stat(input)?.kind is .Dir) {
+        fail Problem { message: "archive input is not a folder: $input" }
+    }
+    let root = absolute(input)?
+    let output = resolve_archive_output(root, opts.output, opts.zip)?
+    let selection = select_archive(root, output, opts)?
+    if selection.files.is_empty() { fail Problem { message: "archive found no matching files" } }
+    if opts.zip {
+        run_zip(opts, root, output, move selection, mut progress)?
+    } else {
+        run_tar(opts, root, output, move selection.files)?
+    }
+}
+
+fn archive_clipboard(output: str)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { Problem, std.sys.IoError } {
+    copy_file(output)?
+    std.sys.Stdio.eprintln("Copied archive file to the clipboard")
+}
+
+fn run_tar(opts: Options, root: str, output: str, move files: Vec<str>)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+    fails { Problem, std.sys.IoError } {
+    let count = files.len()
+    if opts.verbose {
+        for file in files { std.sys.Stdio.eprintln("Included: $file") }
+    }
+    if opts.files && !opts.ai {
+        write_tar_zst(output, root, files)?
+        std.sys.Stdio.eprintln("Archived $count files to $output")
+        return
+    }
+    let temp = std.r#test.TempDir.with_prefix("promptcat-archive")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let stage = temp.path()
+    if opts.files {
+        for file in files { stage_archive_file(root, stage, file)? }
+    } else {
+        let path = std.path.join(stage, "export.txt")
+        export_text(root, files, path)?
+    }
+    let generated = if opts.ai { write_ai(root, files, stage)? } else { Vec.new<str>() }
+    let entries: Vec<str> = if opts.files { move files } else { ["export.txt"] }
+    for name in move generated { entries.push(move name) }
+    write_tar_zst(output, stage, entries)?
+    if !opts.files && opts.archive_clipboard { archive_clipboard(output)? }
+    let format = if opts.files { "" } else { " as export.txt" }
+    let pack = if opts.ai { " with AI navigation pack" } else { "" }
+    std.sys.Stdio.eprintln("Archived $count files$format$pack to $output")
+}
+
+fn stage_archive_file(root: str, stage: str, relative: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.path.join(root, relative)
+    let target = std.path.join(stage, relative)
+    if std.path.parent_view(target) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+    let link = try std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(target))
+    if link.is_err() { let _ = std.sys.Fs.copy_file(source, target)? }
+}
+
+// Have tar run its zstd filter and stream directly into a sibling temporary
+// file. Paths go only to the NUL-delimited list, never to a shell or argv.
+fn write_tar_zst(output: str, root: str, files: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let archive = std.sys.AtomicFile.create(output, 0o600)?
+    try {
+        let cmd = std.sys.command("tar")
+        cmd.args = ["--zstd", "-cf", "-", "--null", "--files-from=-"]
+        cmd.cwd = root.clone()
+        cmd.stdout = .File { path: archive.temp_path().to_str_lossy() }
+        cmd.stderr = .Inherit
+        let child = std.sys.spawn_stdin(cmd)?
+        try {
+            let list = std.bytes.Bytes.new()
+            for name in files {
+                list.push_str(name)
+                list.push_byte(0)
+                if list.len() >= 65536 {
+                    child.write_all(list.view_of())?
+                    list.clear()
+                }
+            }
+            if !list.is_empty() { child.write_all(list.view_of())? }
+        } catch {
+            e => { std.sys.PipeChild.abort(move child); fail e },
+        }
+        let status = std.sys.PipeChild.close_exit(move child)?
+        if !(status is .Code(0)) { fail Problem { message: "tar archive: $status" } }
+    } catch {
+        e => { std.sys.AtomicFile.abort(move archive); fail e },
+    }
+    std.sys.AtomicFile.commit(move archive)?
+}

@@ -1,0 +1,39 @@
+namespace promptcat
+
+test "completion scripts advertise archive flags and commands" {
+    for shell in ["bash", "fish", "zsh", "powershell"] {
+        let script = completion_script(shell)?
+        for name in ["promptcat", "clipboard", "update", "pack"] { assert script.contains(name) }
+        for flag in ["ai", "chatgpt", "exclude-repo", "explain", "verbose"] {
+            assert script.contains("--$flag") || script.contains("-l $flag")
+        }
+    }
+    assert (try completion_script("unknown")).is_err()
+}
+
+test "completion preserves an existing PowerShell profile across reinstalls" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("PROFILE", "/user/profile.ps1")
+        std.sys.Fs.make_dir_all("/user")?
+        std.sys.write_text("/user/profile.ps1", "Set-Alias ls Get-ChildItem")?
+        complete(Options { shell: " PwSh ", install: true })?
+        let first = std.sys.Fs.read_text("/user/profile.ps1")?
+        assert first.starts_with("Set-Alias ls Get-ChildItem\n# BEGIN promptcat autocomplete\nRegister-ArgumentCompleter")
+        assert first.ends_with("# END promptcat autocomplete\n")
+        std.sys.write_text("/user/profile.ps1", "${first}Write-Host 'after'\n")?
+        complete(Options { shell: "ps", install: true })?
+        assert std.sys.Fs.read_text("/user/profile.ps1")? == "${first}Write-Host 'after'\n"
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Installed ps autocomplete at /user/profile.ps1")
+    }
+}
+
+test "shell detection prints the script without needing a home directory" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("SHELL", "/usr/bin/fish")
+        complete(Options {})?
+        let expected = if std.os.target() is .Windows { "Register-ArgumentCompleter" } else { "# promptcat fish completion" }
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with(expected)
+    }
+}

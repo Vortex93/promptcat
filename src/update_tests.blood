@@ -1,0 +1,54 @@
+namespace promptcat
+
+test "release comparison uses three unsigned decimal components" {
+    assert compare_versions("0.1.0", "0.2.0")? == -1
+    assert compare_versions("0.2.0", "v0.2.0")? == 0
+    assert compare_versions("0.3.0", "0.2.0")? == 1
+    assert compare_versions("1.0.0", "0.99.99")? == 1
+    assert compare_versions("1.2.3", "2.0.0")? == -1
+    assert compare_versions("v1.2.10", "1.2.9")? == 1
+    for invalid in ["1.2", "", "1.2.3.4", "v1.2.3-rc1", "v1..1", "+1.2.3", "-1.2.3", "18446744073709551616.1.2"] {
+        assert (try stable_version(invalid)).is_err()
+    }
+}
+
+test "release metadata selects only the host's asset and checksums" {
+    let release = decode_release(r#"{
+        "id": 420, "tag_name": "v0.1.2", "assets": [
+            {"name": "checksums.txt", "browser_download_url": "https://example.org/sums"},
+            {"name": "promptcat_0.1.2_darwin_arm64.tar.gz", "size": 400, "browser_download_url": "https://example.org/mac"}
+        ]
+    }"#)?
+    let name = release_asset(release.tag_name, .MacOs, .Aarch64)?
+    let (archive, sums) = release_urls(release, name)?
+    assert archive == "https://example.org/mac"
+    assert sums == "https://example.org/sums"
+    let windows = release_asset(release.tag_name, .Windows, .X86_64)?
+    assert windows == "promptcat_0.1.2_windows_amd64.zip"
+    assert (try release_urls(release, windows)).is_err()
+}
+
+test "release checksum rejects tampered bytes and unknown assets" {
+    let name = "promptcat_0.1.2_linux_amd64.tar.gz"
+    let sums = "invalid  other\nEE5B3346EDE73BA6EA3E552775E029195FE8722044029111B2C3C02448807B19  $name\r\n"
+    verify_checksum("release archive", name, sums)?
+    assert (try verify_checksum("tampered", name, sums)).is_err()
+    assert (try verify_checksum("release archive", "promptcat_0.1.2_linux_arm64.tar.gz", sums)).is_err()
+}
+
+// GNU tar and Info-ZIP fixtures: alias/promptcat[.exe] is a symlink to the
+// regular file repo/promptcat[.exe] that follows it in the same archive.
+test "tar.gz release skips links and extracts the nested binary" {
+    let archive = std.enc.base64_decode_vec("H4sIAAAAAAAAA+3RTQrCMBCG4RwlJ+hPTJPzjOKioCZM48LbW3TVChWEIOL7bGYgED7mk9MoU5s1nXM5SDE1dLMY42PO1vN174cw7Ix1TdPqMaeq8a5TEbXWaEqb3797/1HV72ue/QfvN/oPq/6d752xXZ04S3/e/368iN6+nQIAAAAAAAAAAAAAAADAJ+4TvyjOACgAAA==", .Standard)?
+    assert std.bytes.eq(extract_release_tar(archive)?, "binary")
+    archive.truncate(archive.len() - 2)
+    assert (try extract_release_tar(archive)).is_err()
+}
+
+test "zip release skips links and validates the binary CRC" {
+    let archive = std.enc.base64_decode_vec("UEsDBAoAAAAAAAAAIQBcA6mWFQAAABUAAAATAAAAYWxpYXMvcHJvbXB0Y2F0LmV4ZS4uL3JlcG8vcHJvbXB0Y2F0LmV4ZVBLAwQUAAAACAAAACEAyK1PRwoAAAAYAAAAEgAAAHJlcG8vcHJvbXB0Y2F0LmV4ZUvKzEssqkzCIAFQSwECHgMKAAAAAAAAACEAXAOplhUAAAAVAAAAEwAAAAAAAAAAAAAA/6EAAAAAYWxpYXMvcHJvbXB0Y2F0LmV4ZVBLAQIeAxQAAAAIAAAAIQDIrU9HCgAAABgAAAASAAAAAAAAAAEAAACkgUYAAAByZXBvL3Byb21wdGNhdC5leGVQSwUGAAAAAAIAAgCBAAAAgAAAAAAA", .Standard)?
+    assert extract_release_zip(archive)?.to_str()? == "binarybinarybinarybinary"
+    let crc = archive.len() - 22 - 18 - 46 + 16
+    archive[crc] = 0
+    assert (try extract_release_zip(archive)).is_err()
+}

@@ -1,0 +1,160 @@
+namespace promptcat
+
+fn complete(opts: Options) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let shell = std.text.lower(opts.shell.trim())
+    if shell.is_empty() {
+        shell = if std.os.target() is .Windows {
+            "powershell"
+        } else {
+            std.text.lower(std.path.file_name(std.sys.Env.var("SHELL") ?? "") ?? "bash")
+        }
+    }
+    let script = completion_script(shell)?
+    if !opts.install {
+        std.sys.Stdio.write_out(script)?
+        return
+    }
+
+    let .Some(home) = std.sys.home_dir() else { fail Problem { message: "find home directory: home is not set" } }
+    let path = match shell {
+        "bash" => std.path.join(home, ".local/share/bash-completion/completions/promptcat"),
+        "fish" => std.path.join(home, ".config/fish/completions/promptcat.fish"),
+        "zsh" => std.path.join(home, ".local/share/zsh/site-functions/_promptcat"),
+        _ => std.sys.Env.var_non_empty("PROFILE") ?? std.path.join(home, ".config/powershell/Microsoft.PowerShell_profile.ps1"),
+    }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    if shell == "ps" || shell == "pwsh" || shell == "powershell" {
+        let existing = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => [],
+            _ => ?,
+        }
+        install_completion(path, completion_profile(existing, script))?
+    } else {
+        install_completion(path, script)?
+    }
+    std.sys.Stdio.eprintln("Installed $shell autocomplete at $path")
+}
+
+// Write through an existing profile symlink instead of replacing the link.
+fn install_completion(path: str, content: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move file)?
+    std.sys.Fs.write_all(file, content)?
+}
+
+// Preserve everything outside our block byte-for-byte, including a profile's BOM.
+fn completion_profile(existing: [u8], script: str) -> Vec<u8> {
+    let begin = "# BEGIN promptcat autocomplete"
+    let end = "# END promptcat autocomplete"
+    let n = existing.len()
+    let start = std.bytes.find(existing, 0, n, begin)
+    let finish = std.bytes.find(existing, start, n, end)
+    let prefix = if finish == n { n } else { start }
+    let content = std.bytes.Bytes.with_capacity(n + script.len() + begin.len() + end.len() + 3)
+    content.push_bytes(existing[0..prefix])
+    if finish == n && n > 0 && existing[n - 1] != 10 { content.push_str("\n") }
+    content.push_str(begin)
+    content.push_str("\n")
+    content.push_str(script)
+    content.push_str(end)
+    if finish < n {
+        let rest = existing[finish + end.len()..n]
+        if rest.len() == 0 || (rest[0] != 10 && rest[0] != 13) { content.push_str("\n") }
+        content.push_bytes(rest)
+    } else {
+        content.push_str("\n")
+    }
+    std.bytes.Bytes.into_vec(move content)
+}
+
+fn completion_script(shell: str) -> str fails { Problem } {
+    match shell {
+        "bash" => BASH_COMPLETION,
+        "fish" => FISH_COMPLETION,
+        "zsh" => ZSH_COMPLETION,
+        "powershell" | "pwsh" | "ps" => POWERSHELL_COMPLETION,
+        _ => fail Problem { message: "unsupported shell \"$shell\" (supported: bash, fish, zsh, powershell)" },
+    }
+}
+
+const BASH_COMPLETION: str = r#"# promptcat bash completion
+_promptcat() {
+    local cur=${COMP_WORDS[COMP_CWORD]}
+    local commands="auto archive pack update autocomplete clipboard"
+    local options="--help --version --upgrade --max-size --fullpath --include --pattern --output --files --clipboard --ai --chatgpt --explain --verbose --exclude --ignore-dir --exclude-repo"
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=($(compgen -W "${commands} ${options}" -- "${cur}"))
+    elif [[ ${COMP_WORDS[1]} == autocomplete && ${COMP_CWORD} -eq 2 ]]; then
+        COMPREPLY=($(compgen -W "install bash fish zsh powershell" -- "${cur}"))
+    elif [[ (${COMP_WORDS[1]} == archive || ${COMP_WORDS[1]} == pack) && ${COMP_CWORD} -eq 2 ]]; then
+        COMPREPLY=($(compgen -W "${options}" -- "${cur}"))
+    elif [[ ${cur} == -* ]]; then
+        COMPREPLY=($(compgen -W "${options}" -- "${cur}"))
+    else
+        COMPREPLY=($(compgen -f -- "${cur}"))
+    fi
+}
+complete -F _promptcat promptcat
+"#
+
+const FISH_COMPLETION: str = r#"# promptcat fish completion
+complete -c promptcat -f
+complete -c promptcat -n '__fish_use_subcommand' -a 'auto archive pack update autocomplete clipboard' -d 'Promptcat command'
+complete -c promptcat -n '__fish_seen_subcommand_from autocomplete' -a 'install bash fish zsh powershell' -d 'Completion target'
+complete -c promptcat -n '__fish_use_subcommand' -l help -s h -d 'Show help'
+complete -c promptcat -n '__fish_use_subcommand' -l version -s v -d 'Show version'
+complete -c promptcat -n '__fish_use_subcommand' -l upgrade -d 'Legacy alias for update'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l include -r -d 'Add archive patterns'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l pattern -r -d 'Replace archive patterns'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l output -r -d 'Archive output path'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l files -d 'Store files separately'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l clipboard -d 'Copy archive file to clipboard'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l ai -d 'Add AI navigation pack'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l chatgpt -d 'ZIP with source files and indexed AI navigation'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l explain -d 'Explain skipped paths'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l verbose -d 'List included and skipped paths'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l max-size -r -d 'Maximum file size'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l ignore-dir -r -d 'Ignored directory'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -l exclude-repo -r -d 'Exclude repository folder'
+complete -c promptcat -n '__fish_seen_subcommand_from archive pack' -a '(__fish_complete_path)'
+"#
+
+const ZSH_COMPLETION: str = r#"#compdef promptcat
+
+_promptcat() {
+    _arguments \
+        '1:command:(auto archive pack update autocomplete clipboard)' \
+        '--help[Show help]' \
+        '--version[Show version]' \
+        '--upgrade[Legacy alias for update]' \
+        '--max-size=[Maximum file size]' \
+        '--fullpath[Output absolute paths]' \
+        '--include=[Include extensions or archive patterns]' \
+        '--pattern=[Replace archive patterns]' \
+        '--output=[Archive output path]' \
+        '--files[Store archive files separately]' \
+        '--clipboard[Copy archive file to clipboard]' \
+        '--chatgpt[ZIP with source files and indexed AI navigation]' \
+        '--explain[Explain skipped paths]' \
+        '--verbose[List included and skipped paths]' \
+        '--ai[Add AI navigation pack]' \
+        '--exclude=[Exclude extensions]' \
+        '--ignore-dir=[Ignore directory]' \
+        '--exclude-repo=[Exclude repository folder]' \
+        '*:file:_files'
+}
+
+_promptcat "$@"
+"#
+
+const POWERSHELL_COMPLETION: str = r#"Register-ArgumentCompleter -Native -CommandName promptcat -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $commands = @('auto', 'archive', 'pack', 'update', 'autocomplete', 'clipboard')
+    $options = @('--help', '--version', '--upgrade', '--max-size', '--fullpath', '--include', '--pattern', '--output', '--files', '--clipboard', '--ai', '--chatgpt', '--explain', '--verbose', '--exclude', '--ignore-dir', '--exclude-repo')
+    $tokens = $commandAst.CommandElements | ForEach-Object { $_.ToString() }
+    $candidates = if ($tokens.Count -le 1) { $commands + $options } else { $options }
+    $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+}
+"#

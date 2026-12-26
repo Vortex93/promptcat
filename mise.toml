@@ -13,8 +13,8 @@ description = "Alias for release"
 run = "bun scripts/release.mjs"
 
 [tasks.install]
-description = "Install promptcat into GOBIN or GOPATH/bin"
-run = "go install ./cmd/promptcat"
+description = "Install promptcat under PREFIX (default: ~/.local)"
+run = "./install.sh"
 
 [tasks.release]
 description = "Create and push a version tag to trigger the GitHub release workflow"
@@ -26,4 +26,7 @@ run = "bun install --frozen-lockfile"
 
 [tasks.test]
 description = "Run all tests"
-run = "go test ./..."
+run = '''
+blood test
+python3 -m unittest discover -s tests -p '*_test.py'
+'''

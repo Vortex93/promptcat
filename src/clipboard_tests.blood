@@ -1,0 +1,37 @@
+namespace promptcat
+
+fn clipboard_test_executable(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, script)?
+}
+
+@target(os: "linux")
+test "clipboard backend falls back after failure and streams the file URI" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clipboard")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        clipboard_test_executable(dir.join("wl-copy")?, "#!/bin/sh\nexit 1\n")?
+        clipboard_test_executable(dir.join("xclip")?, r#"#!/bin/sh
+printf '%s\n' "$@" > "${0%/*}/args"
+/bin/cat > "${0%/*}/data"
+"#)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", root)
+            copy_text("line 1\nline 2")?
+            assert std.sys.Fs.read_text(dir.join("args")?)? == "-selection\nclipboard\n"
+            assert std.sys.Fs.read_text(dir.join("data")?)? == "line 1\nline 2"
+            copy_file("/dir/project #1%.zip")?
+            assert std.sys.Fs.read_text(dir.join("args")?)? == "-selection\nclipboard\n-t\ntext/uri-list\n"
+            assert std.sys.Fs.read_text(dir.join("data")?)? == "file:///dir/project%20%231%25.zip\n"
+        }
+    }
+}
+
+test "missing clipboard utilities give an actionable error" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess } {
+        let .Err(problem) = try copy_text("sample") else { fail Problem { message: "expected missing clipboard command" } }
+        assert problem.message.contains("no supported clipboard command found")
+    }
+}

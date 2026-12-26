@@ -1,0 +1,84 @@
+namespace promptcat
+
+priv fn filter_fixture(root: str, files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for item in files {
+        let path = std.path.join(root, item.0)
+        if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(path, item.1)?
+    }
+}
+
+priv fn skipped_for(result: Selection, path: str, reason: str) -> bool {
+    for item in result.skipped {
+        if item.path == path { return item.reason == reason }
+    }
+    false
+}
+
+test "archive safety precedes explicit patterns, size, and extension checks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        filter_fixture(root, [
+            ("main.go", "package main"), ("other.txt", "not selected"), ("private.key", "private key"),
+            ("logo.svg", "<svg/>"), ("renamed.data", "  <?xml version=\"1.0\"?><SVG/>"),
+            ("binary.mystery", "foo\x00bar"), ("huge.secret", "abcdefghijklmnopqrstuvwxyz0123456789"),
+            ("huge.txt", "abcdefghijklmnopqrstuvwxyz0123456789"), (".env", "TOKEN=x"),
+            ("public.env.production", "TOKEN=x"), ("public.env.example", "TOKEN=example"),
+            ("id_ed25519", "private"), (".AWS/config", "access"), ("renamed.txt", "-----BEGIN PRIVATE KEY-----"),
+            ("Node_Modules/nested.txt", "dependency"), ("out.zip", "previous"), ("nested/repo/main.go", "excluded"),
+        ])?
+        let opts = Options { max_size: 32, explain: true, excluded_repos: ["nested/./repo/"], patterns: ["**.go", "**.key", "**.svg", "**.example"] }
+        archive_defaults(mut opts)
+        let result = select_archive(root, temp.join("out.zip")?, opts)?
+        assert result.files == ["main.go", "public.env.example"]
+        for path in ["huge.secret", "private.key", ".env", "public.env.production", "id_ed25519", ".AWS/config"] {
+            assert skipped_for(result, path, "sensitive path")
+        }
+        assert skipped_for(result, "huge.txt", "too large")
+        assert skipped_for(result, "renamed.data", "media or archive content")
+        assert skipped_for(result, "binary.mystery", "binary content")
+        assert skipped_for(result, "renamed.txt", "private key content")
+        assert skipped_for(result, "logo.svg", "media or binary extension")
+        assert skipped_for(result, "Node_Modules", "ignored directory")
+        assert skipped_for(result, "out.zip", "archive output")
+        assert skipped_for(result, "nested/repo", "excluded repository")
+        assert skipped_for(result, "other.txt", "pattern mismatch")
+        let errors = std.sys.Stdio.Capture.stderr_text()?
+        assert errors.contains("Skipping (sensitive path): huge.secret\n")
+        assert errors.contains("Skipping (ignored directory): Node_Modules\n")
+        assert !errors.contains("TOKEN=x")
+    }
+}
+
+test "archive checks complete file for private keys, media, invalid UTF-8 and NUL bytes" {
+    assert archive_content_reason(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") == "media or archive content"
+    assert archive_content_reason(b"\x28\xb5\x2f\xfd") == "media or archive content"
+    assert archive_content_reason("RIFF1234WAVE") == "media or archive content"
+    assert archive_content_reason("\n\t<SVG/>") == "media or archive content"
+    assert archive_content_reason("<div><svg/></div>") == ""
+    assert archive_content_reason(b"text\xff") == "non-UTF-8 text"
+    assert archive_content_reason("-----BEGIN PUBLIC KEY-----") == ""
+    assert archive_content_reason("-----BEGIN lowercase PRIVATE KEY-----") == ""
+    let data = Vec.filled<u8>(8100, 'x')
+    data.push(0)
+    assert archive_content_reason(data) == "binary content"
+    data.push_str("-----BEGIN OPENSSH V2 PRIVATE KEY-----")
+    assert archive_content_reason(data) == "private key content"
+}
+
+test "archive skips links to files, directories and standalone ignore rules" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        filter_fixture(root, [("folder/readme", "source"), ("rules", "folder/\n")])?
+        std.sys.Fs.symlink("rules", temp.join(".gitignore")?)?
+        std.sys.Fs.symlink("folder", temp.join("alias")?)?
+        std.sys.Fs.symlink("folder/readme", temp.join("copy")?)?
+        let result = select_archive(root, "", Options { patterns: ["**"] })?
+        assert result.files == ["folder/readme", "rules"]
+        for path in [".gitignore", "alias", "copy"] { assert skipped_for(result, path, "symlink") }
+    }
+}

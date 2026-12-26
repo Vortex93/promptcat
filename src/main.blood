@@ -1,0 +1,126 @@
+namespace promptcat
+
+const USAGE: str = r#"promptcat - concatenate text and source files for AI prompts
+
+Usage:
+  promptcat [options] <files...>
+  promptcat auto [options]
+  promptcat archive [options] [folder]
+  promptcat pack [options] [folder]
+  promptcat clipboard [options] [files or folders...]
+  promptcat autocomplete [install] [shell]
+  promptcat update
+
+Options:
+  -h, --help             Show help
+  -v, --version          Show version
+  --upgrade              Legacy alias for update
+  --fullpath             Output absolute file paths
+  --max-size=1MB         Skip larger files (archives default to 1 MiB)
+  --include=blood,md     Select extensions, or add glob patterns for archives
+  --exclude=json,lock    Exclude extensions
+  --ignore-dir=name      Ignore directories by name
+  !pattern               Exclude files matching a glob pattern
+  --                     Treat remaining arguments as inputs
+
+Archive options:
+  --pattern=**.go,**.ts  Replace default glob patterns
+  --output=PATH          Set output path (default: archive.tar.zst)
+  --files                Store files separately instead of export.txt
+  --ai                   Include AI navigation tools and project metadata
+  --chatgpt              ZIP of original files, inventory, and guide (archive.zip)
+  --clipboard            Copy the generated archive file to the clipboard
+  --exclude-repo=PATH    Exclude a repository and its contents (repeatable)
+  --explain              Report the first reason each path was skipped
+  --verbose              List included and skipped paths
+  pack                   Shortcut for archive --chatgpt
+
+Output format:
+  <<<FILE: "path/to/file">>>
+  <file contents>
+  <<<END FILE>>>
+
+Examples:
+  promptcat "src/**/*.blood" "!**/*_tests.blood"
+  promptcat --include=go,md --ignore-dir=.git,node_modules "**/*"
+  promptcat auto
+  promptcat clipboard .
+  promptcat pack . --output=project.zip
+  promptcat archive --ai --exclude-repo=apps/legacy
+  promptcat autocomplete install fish
+"#
+
+fn clipboard_inputs(mut opts: Options) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem, std.sys.IoError } {
+    if opts.inputs.is_empty() { opts.inputs.push(".") }
+    let dirs: Vec<str> = []
+    let patterns: Vec<str> = []
+    for path in opts.inputs {
+        if !has_glob(path) && (try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind is .Dir {
+            dirs.push(path.clone())
+        } else { patterns.push(path.clone()) }
+    }
+    if !dirs.is_empty() { archive_defaults(mut opts) }
+    let result: Vec<str> = []
+    let seen = Set.new<str>()
+    for dir in dirs {
+        if has_symlink(dir)? { std.sys.Stdio.eprintln("Skipping (symlink path): $dir"); continue }
+        let found = select_archive(absolute(dir)?, "", opts)?
+        for file in found.files {
+            let path = std.path.normalize(std.path.join(dir, file))
+            // An absolute directory operand must not hide matches relative to that folder.
+            let skip = for pattern in opts.exclusions {
+                if glob_matches(pattern, file) || (path != file && glob_matches(pattern, path)) { break true }
+            } else { false }
+            if !skip && seen.insert(path.clone()) { result.push(move path) }
+        }
+    }
+    for path in move expand(patterns, opts.exclusions, opts.ignored)? {
+        let ignored = ignored_path(path, opts.ignored)
+        if ignored {
+            for dir in dirs {
+                let rel = std.path.relative(absolute(dir)?, absolute(path)?)
+                if rel != ".." && !rel.starts_with("../") && !ignored_path(rel, opts.ignored) {
+                    ignored = false
+                    break
+                }
+            }
+        }
+        if !ignored && seen.insert(path.clone()) { result.push(move path) }
+    }
+    result
+}
+
+fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock }
+    fails { Problem, std.sys.IoError } {
+    let opts = try { parse_args(args)? } catch {
+        Problem { message } => fail Problem { message: "$message\n\n$USAGE" },
+    }
+    if opts.help { std.sys.Stdio.write_out(USAGE)?; return }
+    if opts.version { std.sys.Stdio.write_out("promptcat $VERSION ($BUILD_DATE)\n")?; return }
+    if opts.upgrade { update()?; return }
+    if opts.autocomplete { complete(opts)?; return }
+    if opts.archive { run_archive(opts)?; return }
+    let inputs = if opts.auto { auto_files(opts.ignored)? }
+        else if opts.clipboard { clipboard_inputs(mut opts)? }
+        else { expand(opts.inputs, opts.exclusions, opts.ignored)? }
+    if inputs.is_empty() { fail Problem { message: USAGE } }
+    if opts.clipboard {
+        let text = std.bytes.Bytes.new()
+        let _ = format_files("", inputs, opts, { data => text.push_bytes(data) })?
+        copy_text(text)?
+        std.sys.Stdio.eprintln("Copied Promptcat output to the clipboard")
+    } else {
+        let _ = format_files("", inputs, opts, { data => std.sys.Stdio.write_out_no_sigpipe(data)? })?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())?; 0 } catch {
+            Problem { message } => { std.sys.Stdio.eprintln(message); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 1 },
+        }
+    }
+}

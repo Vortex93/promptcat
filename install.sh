@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if ! command -v go >/dev/null 2>&1; then
-    printf 'Error: Go is required to install Promptcat. Install Go and try again.\n' >&2
+if ! command -v blood >/dev/null 2>&1; then
+    printf 'Error: install Blood 0.0.23 and put blood on PATH.\n' >&2
     exit 1
 fi
 
-# Install this checkout regardless of the caller's working directory.
-project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-cd -- "$project_root"
-exec go install ./cmd/promptcat
+bindir="${PREFIX:-$HOME/.local}/bin"
+mkdir -p -- "$bindir"
+bindir="$(cd -- "$bindir" && pwd)"
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+tmp="$(mktemp -d "$bindir/.promptcat.XXXXXXXX")"
+trap 'rm -rf -- "$tmp"' EXIT
+blood build --release -o "$tmp/promptcat"
+mv -f -- "$tmp/promptcat" "$bindir/promptcat"
+printf 'Installed %s/promptcat\n' "$bindir"

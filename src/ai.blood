@@ -1,0 +1,394 @@
+namespace promptcat
+
+const AI_PACK_DIRECTORY: str = ".promptcat"
+
+@derive(std.Json)
+struct AiFileRecord {
+    path: str
+    language: str
+    role: str
+    sha256: str
+    size: u64
+    lines: u64
+}
+
+@derive(std.Json)
+struct AiChange {
+    path: str
+    status: str
+    staged: bool
+    worktree: bool
+    archived: bool
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct AiGit {
+    available: bool = false
+    @std.Json(omit_empty) branch: str = ""
+    @std.Json(omit_empty) commit: str = ""
+    @std.Json(omit_empty) upstream: str = ""
+    @std.Json(omit_empty) base_branch: str = ""
+    dirty: bool = false
+}
+
+@derive(std.Json)
+struct AiRepository {
+    path: str
+    git: AiGit
+    @std.Json(omit_empty) changes: Vec<AiChange>
+}
+
+@derive(std.Json)
+struct AiPatch {
+    path: str
+    repository: str
+    kind: str
+    @std.Json(omit_empty) commit: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct AiProject {
+    schema_version: u64
+    generator: str
+    version: str
+    generated_at: str
+    mode: str
+    file_count: u64
+    languages: Map<str, u64>
+    git: AiGit
+    @std.Json(omit_empty) changes: Vec<AiChange>
+    @std.Json(omit_empty) repositories: Vec<AiRepository>
+    @std.Json(omit_empty) patches: Vec<AiPatch>
+}
+
+fn language_for_path(path: str) -> str {
+    match ext(path) {
+        ".blood" => "blood",
+        ".go" => "go",
+        ".js" | ".mjs" | ".cjs" | ".jsx" => "javascript",
+        ".ts" | ".tsx" => "typescript",
+        ".vue" => "vue",
+        ".svelte" => "svelte",
+        ".py" => "python",
+        ".rs" => "rust",
+        ".java" => "java",
+        ".kt" | ".kts" => "kotlin",
+        ".cs" => "csharp",
+        ".dart" => "dart",
+        ".swift" => "swift",
+        ".c" | ".h" => "c",
+        ".cc" | ".cpp" | ".hpp" | ".hh" | ".hxx" => "cpp",
+        ".php" => "php",
+        ".rb" => "ruby",
+        ".ex" | ".exs" => "elixir",
+        ".sh" | ".bash" | ".zsh" => "shell",
+        ".lua" => "lua",
+        ".scala" => "scala",
+        ".groovy" => "groovy",
+        ".zig" => "zig",
+        ".fs" | ".fsx" => "fsharp",
+        ".clj" | ".cljs" | ".cljc" => "clojure",
+        ".pl" | ".pm" => "perl",
+        ".r" => "r",
+        ".sql" => "sql",
+        ".proto" => "protobuf",
+        ".graphql" | ".gql" => "graphql",
+        ".tf" => "terraform",
+        ".json" => "json",
+        ".yaml" | ".yml" => "yaml",
+        ".toml" => "toml",
+        ".xml" => "xml",
+        ".html" | ".htm" => "html",
+        ".css" | ".scss" | ".sass" | ".less" => "css",
+        _ => "text",
+    }
+}
+
+fn language_has_symbol_index(language: str) -> bool {
+    match language {
+        "blood" | "go" | "javascript" | "typescript" | "vue" | "svelte" | "python" | "rust" |
+        "java" | "kotlin" | "csharp" | "dart" | "swift" | "c" | "cpp" | "php" | "ruby" |
+        "elixir" | "shell" | "lua" | "scala" | "groovy" | "zig" | "fsharp" | "clojure" |
+        "perl" | "r" | "sql" | "protobuf" | "graphql" | "terraform" => true,
+        _ => false,
+    }
+}
+
+fn ai_write(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, data)?
+}
+
+fn write_json<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(value, .{}, mut data)
+    data.push_byte(10)
+    ai_write(path, data, 0o644)?
+}
+
+fn ai_git_command(directory: str, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    cmd.cwd = directory.clone()
+    cmd.args = move args
+    cmd
+}
+
+// Missing Git or an unset ref is normal during discovery, unlike a failed patch command.
+fn ai_query(directory: str, move args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = ai_git_command(directory, move args)
+    let .Ok(output) = try std.sys.Process.run_status(cmd) else { return "" }
+    if !(output.status is .Code(0)) { return "" }
+    output.stdout.strip_suffix("\n") ?? move output.stdout
+}
+
+struct AiRoot {
+    directory: str
+    path: str
+    files: Map<str, str> = Map.new()
+}
+
+// Cache the closest worktree for each selected directory. A .git file is as
+// significant as a directory: it may identify a linked worktree or submodule.
+fn ai_roots(root: str, files: Vec<str>) -> Vec<AiRoot> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let roots: Vec<AiRoot> = []
+    let owners = Map.new<str, Option<u64>>()
+    let top = ai_query(root, ["rev-parse", "--show-toplevel"])
+    let outer: Option<u64> = .None
+    if !top.is_empty() {
+        outer = .Some(0)
+        roots.push(AiRoot { directory: move top, path: "." })
+    }
+    for file in files {
+        let path = std.path.normalize(file)
+        if path == ".." || path.starts_with("../") || path.starts_with("/") { continue }
+        let owner = outer
+        let start = 0u64
+        loop {
+            let slash = std.bytes.find_byte(path, start, path.len(), 47)
+            if slash == path.len() { break }
+            let relative = path[0..slash]
+            if owners.lookup(relative) is .Some(cached) {
+                owner = cached
+            } else {
+                let prefix = relative.clone()
+                let directory = std.path.join(root, prefix)
+                if std.sys.Fs.exists("$directory/.git")? {
+                    let worktree = ai_query(directory, ["rev-parse", "--show-toplevel"])
+                    if worktree == directory {
+                        owner = .Some(roots.len())
+                        roots.push(AiRoot { directory: move worktree, path: relative.clone() })
+                    }
+                }
+                owners.insert(move prefix, owner)
+            }
+            start = slash + 1
+        }
+        if owner is .Some(index) {
+            let key = std.path.relative(roots[index].directory, std.path.join(root, path))
+            roots[index].files.insert(move key, move path)
+        }
+    }
+    roots.sort_by { a, b => a.path.cmp(b.path) }
+    roots
+}
+
+fn ai_changes(status: str, files: Map<str, str>) -> Vec<AiChange> {
+    let changes: Vec<AiChange> = []
+    let original = false
+    for entry in status.split_views("\x00") {
+        // In porcelain -z a rename/copy is followed by the old name, not another XY record.
+        if original { original = false; continue }
+        if entry.len() < 4 { continue }
+        let code = entry[0..2]
+        original = code.contains("R") || code.contains("C")
+        let .Some(path) = files.get_view(entry[3..]) else { continue }
+        changes.push(AiChange {
+            path: path.to_owned(), status: code.clone(), archived: true,
+            staged: code.byte(0) != ' ' && code.byte(0) != '?', worktree: code.byte(1) != ' ',
+        })
+    }
+    changes
+}
+
+fn ai_metadata(repo: AiRoot) -> AiRepository needs { std.sys.Process } {
+    let dir = repo.directory
+    let branch = ai_query(dir, ["rev-parse", "--abbrev-ref", "HEAD"])
+    let commit = ai_query(dir, ["rev-parse", "HEAD"])
+    let upstream = ai_query(dir, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+    let base = ai_query(dir, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+    let status = ai_query(dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    let changes = ai_changes(status, repo.files)
+    let git = AiGit {
+        available: true, branch, commit, upstream,
+        base_branch: base.strip_prefix("origin/") ?? move base,
+        dirty: !changes.is_empty(),
+    }
+    AiRepository { path: repo.path.clone(), git, changes }
+}
+
+fn ai_base(directory: str) -> str needs { std.sys.Process } {
+    let base = ai_query(directory, ["rev-parse", "--verify", "origin/HEAD^{commit}"])
+    if !base.is_empty() { return base }
+    ai_query(directory, ["rev-parse", "--verify", "@{upstream}^{commit}"])
+}
+
+fn ai_unborn(repo: AiRoot) needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let head = ai_query(repo.directory, ["symbolic-ref", "-q", "HEAD"])
+    if head.is_empty() { fail Problem { message: "repository ${repo.path} has no readable HEAD" } }
+    let cmd = ai_git_command(repo.directory, ["show-ref", "--verify", "--quiet", move head])
+    let output = std.sys.Process.run_status(cmd)?
+    match output.status {
+        .Code(1) => (),
+        .Code(0) => fail Problem { message: "repository ${repo.path} has an invalid HEAD commit" },
+        _ => fail Problem { message: "check repository ${repo.path} unborn HEAD: ${output.stderr.trim()}" },
+    }
+}
+
+fn ai_patch(repo: AiRoot, cmd: std.sys.Command, stage: str, commit: str, mut patches: Vec<AiPatch>)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    // Do not decode Git's output: text diffs can contain non-UTF-8 bytes.
+    let output = std.sys.run_bytes(cmd, std.u64.MAX)?
+    let worktree = commit.is_empty()
+    if !(output.status is .Code(0)) && !(worktree && output.status is .Code(1)) {
+        let error = std.text.from_utf8_lossy(output.stderr)
+        fail Problem { message: "git ${cmd.args[0]} for repository ${repo.path}: ${error.trim()}" }
+    }
+    let data = output.stdout
+    if data.is_empty() || (!worktree && std.bytes.find(data, 0, data.len(), "diff --git ") == data.len()) { return }
+    let name = if worktree { "worktree.patch" } else { "$commit.patch" }
+    let subdir = if repo.path == "." { "root" } else { "repo/${repo.path}" }
+    let directory = "$AI_PACK_DIRECTORY/patches/$subdir"
+    std.sys.Fs.make_dir_all(std.path.join(stage, directory))?
+    let path = "$directory/$name"
+    ai_write(std.path.join(stage, path), data, 0o644)?
+    patches.push(AiPatch {
+        path, repository: repo.path.clone(),
+        kind: if worktree { "worktree" } else { "commit" }, commit: commit.clone(),
+    })
+}
+
+fn ai_patches(repo: AiRoot, git: AiGit, stage: str, mut patches: Vec<AiPatch>)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    if git.commit.is_empty() { return ai_unborn(repo)? }
+    let paths = Vec.with_capacity<str>(repo.files.len())
+    for key in repo.files.keys_view() { paths.push(":(literal)$key") }
+    paths.sort()
+    let base = ai_base(repo.directory)
+    if !base.is_empty() {
+        // Filter before formatting: format-patch -1 otherwise walks back to an
+        // earlier matching commit when HEAD only changes excluded files.
+        let list = ai_git_command(repo.directory, ["rev-list", "--reverse", "--full-history", "--no-merges", "$base..HEAD", "--"])
+        list.args.append_cloned(paths)
+        let commits = std.sys.Process.run_status(list)?
+        if !(commits.status is .Code(0)) {
+            fail Problem { message: "list commits for repository ${repo.path}: ${commits.stderr.trim()}" }
+        }
+        if !commits.stdout.is_empty() {
+            let format = ai_git_command(repo.directory, ["format-patch", "-1", "--stdout", "--binary", "--full-index", "--no-signature", "--no-ext-diff"])
+            let revision = format.args.len()
+            format.args.push("")
+            format.args.push("--")
+            format.args.append_cloned(paths)
+            for commit in commits.stdout.split_views("\n") {
+                if commit.is_empty() { continue }
+                format.args[revision] = commit.to_owned()
+                ai_patch(repo, format, stage, format.args[revision], mut patches)?
+            }
+        }
+    }
+    let diff = ai_git_command(repo.directory, ["diff", "--no-ext-diff", "--binary", "--full-index", "HEAD", "--"])
+    diff.args.append_move(move paths)
+    ai_patch(repo, diff, stage, "", mut patches)?
+}
+
+fn write_ai(root: str, files: Vec<str>, stage: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let directory = std.path.join(stage, AI_PACK_DIRECTORY)
+    std.sys.Fs.make_dir_all(directory)?
+    let languages = Map.new<str, u64>()
+    for file in files {
+        let language = language_for_path(file)
+        let count = languages.get(language) ?? 0
+        languages.insert(move language, count + 1)
+    }
+    let git = AiGit {}
+    let changes: Vec<AiChange> = []
+    let repositories: Vec<AiRepository> = []
+    let patches: Vec<AiPatch> = []
+    for repo in ai_roots(absolute(root)?, files)? {
+        if repo.files.is_empty() { continue }
+        let record = ai_metadata(repo)
+        ai_patches(repo, record.git, stage, mut patches)?
+        if repo.path == "." {
+            git = record.git.clone()
+            changes = record.changes.clone()
+        }
+        repositories.push(move record)
+    }
+    patches.sort_by { a, b => a.path.cmp(b.path) }
+    let now = std.sys.Clock.wall()
+    let manifest = AiProject {
+        schema_version: 6, generator: "promptcat", version: VERSION,
+        generated_at: std.time.format_rfc3339(std.time.Timestamp { ns: now.ns - now.ns % 1000000000 }),
+        mode: "lazy", file_count: files.len(), languages, git, changes, repositories, patches,
+    }
+    write_json("$directory/project.json", manifest)?
+    ai_write("$directory/AI_INSTRUCTIONS.md", AI_INSTRUCTIONS, 0o644)?
+    ai_write("$directory/tools.py", navigator(), 0o755)?
+    let generated: Vec<str> = ["$AI_PACK_DIRECTORY/AI_INSTRUCTIONS.md", "$AI_PACK_DIRECTORY/tools.py", "$AI_PACK_DIRECTORY/project.json"]
+    for patch in move manifest.patches { generated.push(move patch.path) }
+    generated
+}
+
+const AI_INSTRUCTIONS: str = r#"# Promptcat AI Navigation Pack
+
+This archive uses a lazy navigation pack. Promptcat intentionally does not duplicate the repository into precomputed symbol/reference JSON indexes.
+
+Use .promptcat/tools.py to scan the archived source on demand. The tool works with both archive layouts:
+- default archives containing export.txt;
+- --files archives containing real source files;
+- --chatgpt ZIPs with real files and an inventory in .promptcat/files.json.
+
+## Recommended workflow
+
+1. Read .promptcat/project.json for lightweight project/language/Git metadata. Its repositories array describes every detected repository by archive-relative path; top-level git and changes fields remain for compatibility. Patch records list included per-commit and worktree patches under .promptcat/patches/.
+2. Start with targeted commands instead of recursively reading the repository.
+3. Prefer symbol/context/search before opening whole files.
+4. Use refs/callers/callees/tests/impact only when the task needs relationship information; they are computed lazily.
+5. Treat relationship results as best-effort navigation hints across dynamic/ambiguous languages.
+
+## Commands
+
+    python .promptcat/tools.py files [query]
+    python .promptcat/tools.py map [query]
+    python .promptcat/tools.py symbol <name>
+    python .promptcat/tools.py outline <path>
+    python .promptcat/tools.py imports <path>
+    python .promptcat/tools.py dependents <path-or-import-target>
+    python .promptcat/tools.py read <path> [start-line] [end-line]
+    python .promptcat/tools.py search <text> [path-prefix]
+    python .promptcat/tools.py refs <symbol>
+    python .promptcat/tools.py callers <symbol>
+    python .promptcat/tools.py callees <symbol>
+    python .promptcat/tools.py tests <symbol>
+    python .promptcat/tools.py context <symbol>
+    python .promptcat/tools.py impact <symbol>
+    python .promptcat/tools.py changed
+    python .promptcat/tools.py changed-symbols
+    python .promptcat/tools.py git
+
+For --chatgpt ZIPs, start with START_HERE.md at the ZIP root. The inventory allows
+files/read/search to avoid loading unrelated source files. files and map support
+--limit N --offset N for pagination. read defaults to at most 80 lines; provide
+start/end lines or --source-lines N to expand it. Source ranges also default to
+16,000 output characters (--max-chars N to expand); long search lines are marked
+previews. Read-limit and pagination notices
+are printed to stderr so --json stdout remains machine-readable.
+
+Most commands return compact text by default to reduce tokens. Commands that support structured output accept --json.
+
+The scanner ignores generated .agentpack content by default and masks comments/string literals before semantic relationship scans to reduce false positives.
+"#

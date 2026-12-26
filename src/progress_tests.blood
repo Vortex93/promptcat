@@ -1,0 +1,51 @@
+namespace promptcat
+
+test "Pack progress advances once per file and clears the terminal on failure" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        let progress = PackProgress.new(false)
+        progress.start(2)
+        progress.update()
+        progress.update()
+        let complete = std.sys.Stdio.Capture.stderr_text()?
+        assert complete.contains("0 / 2 files")
+        assert complete.contains("50%  1 / 2 files")
+        assert complete.contains("100%  2 / 2 files")
+        assert !complete.contains("\x1b[32m")
+        progress.update()
+        progress.set_operation("Creating archive")
+        assert std.sys.Stdio.Capture.stderr_text()? == complete
+        progress.set_operation("Writing navigation")
+        progress.clear()
+        let end = std.sys.Stdio.Capture.stderr_text()?
+        assert end.contains("Writing navigation") && end.ends_with("\r\x1b[2K")
+        assert !end.contains("Archive created successfully")
+    }
+}
+
+test "Pack summary omits animation on redirected, verbose and dumb terminals" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        for mode in ["redirected", "verbose", "dumb"] {
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Stdio.Capture.set_tty(mode != "redirected")
+            if mode == "dumb" { std.sys.Env.Test.set("TERM", "dumb") }
+            let progress = PackProgress.new(mode == "verbose")
+            progress.start(1)
+            progress.update()
+            std.sys.Clock.Test.advance(.{ ns: 1200000000 })
+            progress.summary(1, 3, 1234567, "/home/alice/Downloads/out.zip")
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert log.contains("✓ Archive created successfully!")
+            assert log.contains("Files:      1") && log.contains("Skipped:    3 paths")
+            assert log.contains("Size:       1.2 MB") && log.contains("Duration:   1.2s")
+            assert log.contains("Output:     ~/Downloads/out.zip")
+            assert !log.contains("Creating archive") && !log.contains("%")
+            assert !log.contains("\x1b") && !log.contains("\r")
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        }
+        assert pack_output_path("/home/alice2/a.zip") == "/home/alice2/a.zip"
+        assert pack_size(999) == "999 B" && pack_size(1000) == "1.0 KB"
+    }
+}

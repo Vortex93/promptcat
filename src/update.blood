@@ -1,0 +1,278 @@
+namespace promptcat
+
+const RELEASE_API: str = "https://api.github.com/repos/Vortex93/promptcat/releases/latest"
+const RELEASE_LIMIT: u64 = 100 * 1024 * 1024
+
+@derive(std.Json)
+struct GithubAsset { name: str, browser_download_url: str }
+
+@derive(std.Json)
+struct GithubRelease { tag_name: str, assets: Vec<GithubAsset> }
+
+fn update() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let release = decode_release(download_release(RELEASE_API, "GitHub API", true)?)?
+    let tag = release.tag_name
+    if !tag.starts_with("v") { fail Problem { message: "latest release has invalid tag \"$tag\"" } }
+    let comparison = compare_versions(VERSION, tag)?
+    if comparison == 0 {
+        std.sys.Stdio.write_out("promptcat $VERSION is already latest.\n")?
+        return
+    }
+    if comparison > 0 {
+        std.sys.Stdio.write_out("promptcat $VERSION is newer than latest release $tag; refusing downgrade.\n")?
+        return
+    }
+
+    let .Some(cpu) = std.os.host_arch_raw() else { fail Problem { message: "unsupported release architecture" } }
+    let asset = release_asset(tag, std.os.target(), cpu)?
+    let (archive_url, checksums_url) = release_urls(release, asset)?
+    let archive = download_release(archive_url, "download release", false)?
+    let checksums = download_release(checksums_url, "download checksums", false)?
+    verify_checksum(archive, asset, checksums)?
+    let executable = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    if std.os.target() is .Windows {
+        schedule_windows_install(executable, extract_release_zip(archive)?)?
+        std.sys.Stdio.write_out("Upgrade to $tag scheduled; restart promptcat after this process exits.\n")?
+    } else {
+        // SystemFs.write preserves the old executable's permissions and atomically
+        // publishes a sibling temp file by rename.
+        std.sys.Fs.write(executable, extract_release_tar(archive)?)?
+        std.sys.Stdio.write_out("Upgraded promptcat to $tag.\n")?
+    }
+}
+
+fn stable_version(raw: str) -> [u64; 3] fails { Problem } {
+    let version = if raw.starts_with("v") { raw[1..raw.len()] } else { raw }
+    let result = [0u64; 3]
+    let at = 0u64
+    for i in 0..3 {
+        result[i] = try { std.bytes.parse_u64(version, 10, mut at)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail Problem { message: "invalid version \"$version\"" },
+        }
+        if i < 2 && at < version.len() && version.byte(at) == 46 { at += 1 }
+        else if i != 2 || at != version.len() { fail Problem { message: "invalid version \"$version\"" } }
+    }
+    result
+}
+
+fn compare_versions(current: str, latest: str) -> i64 fails { Problem } {
+    let a = stable_version(current)?
+    let b = stable_version(latest)?
+    for i in 0..3 {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    0
+}
+
+fn download_release(url: str, label: str, metadata: bool) -> Vec<u8> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let limit = if metadata { 1024 * 1024u64 } else { RELEASE_LIMIT }
+    let seconds = if metadata { 30u64 } else { 120u64 }
+    let cmd = std.sys.command("curl")
+    cmd.args = ["--disable", "--globoff", "--proto", "=https", "--location", "--silent", "--show-error",
+        "--max-time", "$seconds", "--user-agent", "promptcat-upgrade", "--write-out", "%{http_code}"]
+    if metadata {
+        cmd.args.push("--header")
+        cmd.args.push("Accept: application/vnd.github+json")
+    }
+    cmd.args.push("--")
+    cmd.args.push(url.clone())
+    // run_bytes also bounds chunked responses with no Content-Length. The final
+    // three bytes are curl's HTTP status and never part of the archive digest.
+    let response = std.sys.run_bytes(cmd, limit + 3)?
+    if response.truncated { fail Problem { message: "$label exceeds ${limit / 1048576} MB limit" } }
+    if response.status != .Code(0) || response.stdout.len() < 3 {
+        let reason = std.text.from_utf8_lossy(response.stderr).trim()
+        fail Problem { message: "$label: $reason" }
+    }
+    let body = response.stdout
+    let n = body.len() - 3
+    if !std.bytes.ends_with(body, "200") {
+        let code = std.text.from_utf8_lossy(body.view_of()[n..body.len()])
+        fail Problem { message: "$label returned HTTP $code" }
+    }
+    body.truncate(n)
+    body
+}
+
+fn decode_release(bytes: [u8]) -> GithubRelease fails { Problem } {
+    try { std.json.decode_bytes<GithubRelease>(bytes)? } catch {
+        std.json.Bad { at, expected, .. } => fail Problem { message: "decode GitHub release: expected $expected at byte $at" },
+    }
+}
+
+fn release_asset(tag: str, os: std.os.Os, cpu: std.os.CpuArch) -> str fails { Problem } {
+    let platform = match os {
+        .Linux => "linux", .MacOs => "darwin", .Windows => "windows",
+        .Wasm => fail Problem { message: "unsupported release platform" },
+    }
+    let arch = match cpu { .X86_64 => "amd64", .Aarch64 => "arm64" }
+    let format = if os is .Windows { "zip" } else { "tar.gz" }
+    let version = tag.strip_prefix("v") ?? tag.clone()
+    "promptcat_${version}_${platform}_${arch}.$format"
+}
+
+fn release_urls(release: GithubRelease, asset: str) -> (str, str) fails { Problem } {
+    let archive = ""
+    let checksums = ""
+    for item in release.assets {
+        if item.name == asset { archive = item.browser_download_url.clone() }
+        if item.name == "checksums.txt" { checksums = item.browser_download_url.clone() }
+    }
+    if archive.is_empty() || checksums.is_empty() {
+        fail Problem { message: "release ${release.tag_name} lacks $asset or checksums.txt" }
+    }
+    (archive, checksums)
+}
+
+fn verify_checksum(data: [u8], name: str, checksums: [u8]) fails { Problem } {
+    let at = 0u64
+    while at < checksums.len() {
+        let start = at
+        let end = std.bytes.next_line(checksums, mut at)
+        let line = std.bytes.trim_ascii(checksums[start..end])
+        let sep = std.bytes.find_byte2(line, 0, line.len(), 32, 9)
+        let rest = std.bytes.trim_ascii_start(line[sep..line.len()])
+        let stop = std.bytes.find_byte2(rest, 0, rest.len(), 32, 9)
+        if !std.bytes.eq(rest[0..stop], name) { continue }
+        let digest = ""
+        std.enc.push_hex(mut digest, std.crypto.sha256(data), 32)
+        if !std.bytes.eq_ignore_ascii_case(line, 0, sep, digest) { fail Problem { message: "checksum mismatch for $name" } }
+        return
+    }
+    fail Problem { message: "checksum for $name not found" }
+}
+
+// Read only regular files from release archives. Never use an archive entry as
+// a destination on disk, even for a file that matches the executable's name.
+fn release_member(path: [u8], name: str) -> bool {
+    let base = if std.bytes.rfind_byte(path, 47) is .Some(slash) { slash + 1 } else { 0u64 }
+    std.bytes.eq(path[base..path.len()], name)
+}
+
+fn extract_release_tar(data: [u8]) -> Vec<u8> fails { Problem } {
+    let tar: Vec<u8> = []
+    // Allow for the tar headers, padding, README and license in addition to the executable.
+    let decoder = std.compress.gzip.Decoder.with_options(max_out: RELEASE_LIMIT + 1048576)
+    try {
+        let _ = decoder.push_bounded(data, 0, mut tar)?
+        let _ = decoder.finish(mut tar)?
+    } catch {
+        std.compress.gzip.Error.OutputTooLarge => fail Problem { message: "binary exceeds 100 MB limit" },
+        err => fail Problem { message: "read release archive: $err" },
+    }
+    // Fs.write needs the entire Vec. Reuse the decompressor's allocation.
+    let (start, size) = release_tar_member(tar)?
+    tar.truncate(start + size)
+    tar.consume(start)
+    tar
+}
+
+fn release_octal(field: [u8]) -> u64 fails { Problem } {
+    let end = std.bytes.find_byte(field, 0, field.len(), 0)
+    let digits = std.bytes.trim_ascii(field[0..end])
+    let at = 0u64
+    let value = std.bytes.parse_u64(digits, 8, mut at) ?? 0
+    if at != digits.len() { fail Problem { message: "read release archive: invalid tar header" } }
+    value
+}
+
+fn release_tar_member(tar: [u8]) -> (u64, u64) fails { Problem } {
+    let at = 0u64
+    while at < tar.len() {
+        if at + 512 > tar.len() { fail Problem { message: "read release archive: truncated tar header" } }
+        let header = tar[at..at + 512]
+        if header[0] == 0 { break }
+        let sum = 0u64
+        for i in 0..512 { sum += if i >= 148 && i < 156 { 32u64 } else { header[i].to_u64() } }
+        if sum != release_octal(header[148..156])? { fail Problem { message: "read release archive: invalid tar checksum" } }
+        let size = release_octal(header[124..136])?
+        let name_end = std.bytes.find_byte(header, 0, 100, 0)
+        at += 512
+        if (header[156] == 48 || header[156] == 0) && release_member(header[0..name_end], "promptcat") {
+            if size > RELEASE_LIMIT { fail Problem { message: "binary exceeds 100 MB limit" } }
+            if size == 0 || at + size > tar.len() { fail Problem { message: "read release archive: empty or truncated binary" } }
+            return (at, size)
+        }
+        at += (size + 511) / 512 * 512
+    }
+    fail Problem { message: "promptcat not found in release archive" }
+}
+
+// ZIP stores permissions, sizes and CRCs in the central directory. Local
+// headers alone may omit sizes and cannot distinguish a symbolic link.
+fn extract_release_zip(zip: [u8]) -> Vec<u8> fails { Problem } {
+    let bad = "read release archive: invalid zip"
+    if zip.len() < 22 { fail Problem { message: bad } }
+    let end = zip.len() - 22
+    while std.bytes.load_u32_le(zip, end) != 0x06054b50 || end + 22 + std.bytes.load_u16_le(zip, end + 20).to_u64() != zip.len() {
+        if end == 0 || zip.len() - end >= 65557 { fail Problem { message: bad } }
+        end -= 1
+    }
+    let count = std.bytes.load_u16_le(zip, end + 10).to_u64()
+    let directory = std.bytes.load_u32_le(zip, end + 16).to_u64()
+    let at = directory
+    for _ in 0..count {
+        if at + 46 > end || std.bytes.load_u32_le(zip, at) != 0x02014b50 { fail Problem { message: bad } }
+        let header = zip[at..at + 46]
+        let n = std.bytes.load_u16_le(header, 28).to_u64()
+        let start = at + 46
+        at = start + n + std.bytes.load_u16_le(header, 30).to_u64() + std.bytes.load_u16_le(header, 32).to_u64()
+        if at > end { fail Problem { message: bad } }
+        let mode = std.bytes.load_u16_le(header, 40) & 0xf000
+        if (mode != 0 && mode != 0x8000) || (header[38] & 16) != 0 { continue }
+        let name = zip[start..start + n]
+        if !release_member(name, "promptcat.exe") { continue }
+        let method = std.bytes.load_u16_le(header, 10)
+        let offset = std.bytes.load_u32_le(header, 42).to_u64()
+        if offset + 30 > directory || std.bytes.load_u32_le(zip, offset) != 0x04034b50 { fail Problem { message: bad } }
+        let local = zip[offset..offset + 30]
+        let body = offset + 30 + n + std.bytes.load_u16_le(local, 28).to_u64()
+        let stop = body + std.bytes.load_u32_le(header, 20).to_u64()
+        if stop > directory || std.bytes.load_u16_le(local, 26).to_u64() != n || !std.bytes.eq(zip[offset + 30..offset + 30 + n], name) ||
+            std.bytes.load_u16_le(local, 8) != method || (header[8] & 1) != 0 { fail Problem { message: bad } }
+        let size = std.bytes.load_u32_le(header, 24).to_u64()
+        if size > RELEASE_LIMIT { fail Problem { message: "binary exceeds 100 MB limit" } }
+        if size == 0 { fail Problem { message: bad } }
+        let binary = match method {
+            0 if stop - body == size => {
+                let bytes: Vec<u8> = []
+                bytes.push_bytes(zip[body..stop])
+                bytes
+            },
+            8 => try { std.compress.deflate.inflate_raw(zip[body..stop], size)? } catch {
+                err => fail Problem { message: "read release archive: $err" },
+            },
+            _ => fail Problem { message: bad },
+        }
+        if binary.len() != size || std.hash.crc32(binary) != std.bytes.load_u32_le(header, 16) { fail Problem { message: bad } }
+        return binary
+    }
+    fail Problem { message: "promptcat.exe not found in release archive" }
+}
+
+fn schedule_windows_install(executable: str, binary: [u8]) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(executable, 0o600)?
+    let (path, fd) = std.sys.AtomicFile.into_parts(move staged)
+    errdefer { let _ = try std.sys.Fs.remove_os(path) }
+    {
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, binary)?
+    }
+    let source = powershell_path(path.to_str_lossy())
+    let target = powershell_path(executable)
+    let script = "$$source=$source; $$target=$target; "
+    script.push(r#"for ($i=0; $i -lt 20; $i++) {
+    try { Move-Item -LiteralPath $source -Destination $target -Force -ErrorAction Stop; exit 0 }
+    catch { Start-Sleep -Milliseconds 250 }
+}
+Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue
+exit 1"#)
+    let cmd = std.sys.command("powershell")
+    cmd.args = ["-NoProfile", "-WindowStyle", "Hidden", "-NonInteractive", "-Command", script]
+    let helper = std.sys.spawn_io(cmd, stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped())?
+    if std.sys.IoChild.detach(move helper) is .Err(std.sys.IoDetachError { child, error }) {
+        std.sys.IoChild.abort(move child)
+        fail error
+    }
+}

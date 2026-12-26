@@ -1,0 +1,172 @@
+namespace promptcat
+
+test "Pack output resolves project directories, home and explicit filenames" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("webmail")?
+        let downloads = tmp.join("Downloads")?
+        std.sys.Fs.make_dir_all("$root/outdir")?
+        std.sys.Fs.make_dir_all("$root/frontend")?
+        std.sys.Fs.make_dir_all(downloads)?
+        assert resolve_archive_output(root, "", true)? == "$root/archive.zip"
+        assert resolve_archive_output(root, "", false)? == "$root/archive.tar.zst"
+        assert resolve_archive_output(root, ".", true)? == "$root/webmail.zip"
+        assert resolve_archive_output(root, "outdir", true)? == "$root/outdir/webmail.zip"
+        assert resolve_archive_output(root, "frontend/custom.zip", true)? == "$root/frontend/custom.zip"
+        assert resolve_archive_output(root, downloads, true)? == "$downloads/webmail.zip"
+        assert resolve_archive_output(root, "$downloads/custom.ZIP", true)? == "$downloads/custom.ZIP"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp.path())
+            assert resolve_archive_output("$root/frontend", "~/Downloads/", true)? == "$downloads/frontend.zip"
+            assert resolve_archive_output(root, "~\\Downloads/a.zip", true)? == "$downloads/a.zip"
+            assert resolve_archive_output(root, "~/Downloads/a.tar.zst", false)? == "$downloads/a.tar.zst"
+        }
+        for path in ["missing", "missing/child.zip", "wrong.tar"] {
+            let rejected = try {
+                let _ = resolve_archive_output(root, path, true)?
+                false
+            } catch { Problem { .. } | std.sys.IoError { .. } => true }
+            assert rejected
+        }
+        let no_project = try {
+            let _ = resolve_archive_output("/", downloads, true)?
+            false
+        } catch { Problem { message } => message.contains("filesystem root"), _ => ? }
+        assert no_project
+    }
+}
+
+test "Pack excludes linked trees, protects generated files and rejects symlink destinations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("project")?
+        let other = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.write_text("$root/main.go", "package main\n")?
+        std.sys.write_text("$other/skill.md", "linked skill\n")?
+        if (try std.sys.Fs.symlink("$other/skill.md", "$root/alias.md")).is_err() { return }
+        std.sys.Fs.symlink(other, "$root/skills")?
+        std.sys.Fs.symlink(other, "$other/loop")?
+        std.sys.Fs.symlink("$other/missing", "$root/broken.md")?
+        std.sys.Fs.symlink("$root/main.go", "$root/link.zip")?
+        let rejected = try {
+            let _ = resolve_archive_output(root, "link.zip", true)?
+            false
+        } catch { Problem { message } => message.contains("regular file"), _ => ? }
+        assert rejected
+        let data = std.bytes.Bytes.new()
+        let replaced = try {
+            let _ = load_pack_source(root, "alias.md", 1024, mut data)?
+            false
+        } catch { std.sys.IoError { .. } => true, _ => ? }
+        assert replaced
+        let linked_root = try {
+            run_archive(test_pack_options("$root/skills"))?
+            false
+        } catch { Problem { message } => message.contains("symlink"), _ => ? }
+        assert linked_root && !std.sys.Fs.exists("$other/archive.zip")?
+        let output = std.sys.AtomicFile.create("$other/staged.zip", 0o600)?
+        defer std.sys.AtomicFile.abort(move output)
+        let writer = ZipWriter {}
+        let unsafe_entry = try {
+            writer.write_generated(output, root, "skills/skill.md", mut data)?
+            false
+        } catch { Problem { message } => message.contains("symlink"), _ => ? }
+        assert unsafe_entry
+        let opts = test_pack_options(root)
+        opts.explain = true
+        opts.output = "."
+        std.sys.write_text("$root/project.zip", "old archive")?
+        provide { std.sys.Stdio.Capture } {
+            run_archive(opts)?
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Skipping (symlink): skills")
+        }
+        let entries = read_test_zip("$root/project.zip")?
+        assert entries.contains("main.go") && !entries.contains("project.zip")
+        assert !entries.contains("alias.md") && !entries.contains("broken.md") && !entries.contains("skills/skill.md")
+        assert std.sys.Fs.read_text("$root/main.go")? == "package main\n"
+    }
+}
+
+test "ZIP metadata covers unborn Git and omits late rejected bytes from Git patches" {
+    provide { std.sys.Host } {
+        if std.sys.which("git", .BinaryOnly).is_none() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(root)?
+        let _ = ai_test_git(root, ["init", "-q"])?
+        std.sys.write_text("$root/main.go", "package main\n")?
+        let _ = ai_test_git(root, ["add", "main.go"])?
+        std.sys.write_text("$root/main.go", "package main\n// not committed yet\n")?
+        let opts = test_pack_options(root)
+        opts.output = tmp.join("review.zip")?
+        provide { std.sys.Stdio.Capture } { run_archive(opts)? }
+        let unborn = read_test_zip(opts.output)?
+        assert unborn.get("main.go")? == "package main\n// not committed yet\n"
+        let project = std.json.decode<AiProject>(unborn.get(".promptcat/project.json")?)?
+        assert project.git.available && project.git.commit.is_empty() && project.git.dirty
+        assert project.repositories.len() == 1 && project.changes.len() == 1 && project.patches.is_empty()
+        std.sys.write_text("$root/binary.ts", "original\n")?
+        let _ = ai_test_git(root, ["add", "binary.ts"])?
+        let _ = ai_test_commit(root, "initial")?
+        std.sys.write_text("$root/binary.ts", "private\x00bytes")?
+        provide { std.sys.Stdio.Capture } {
+            let progress = PackProgress.new(false)
+            let selection = Selection { files: ["main.go", "binary.ts"] }
+            run_zip(opts, root, opts.output, move selection, mut progress)?
+        }
+        let entries = read_test_zip(opts.output)?
+        let patch = entries.get(".promptcat/patches/root/worktree.patch")?
+        assert patch.contains("main.go") && !patch.contains("binary.ts") && !patch.contains("private")
+    }
+}
+
+test "Tar zstd exports preserve filenames, framing, navigation and scoped patches" {
+    provide { std.sys.Host } {
+        for tool in ["git", "tar", "zstd"] { if std.sys.which(tool, .BinaryOnly).is_none() { return } }
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("repo")?
+        let _ = ai_test_repo(root, "main.go")?
+        std.sys.write_text("$root/main.go", "package main\n")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/custom file.ext", "plain text\n")?
+        std.sys.write_text("$root/--help", "not an option\n")?
+        std.sys.write_text("$root/.env", "secret\n")?
+        for files in [true, false] {
+            for ai in [true, false] {
+                let dest = tmp.join("extract-$files-$ai")?
+                std.sys.Fs.make_dir_all(dest)?
+                let opts = Options { archive: true, files, ai, inputs: [root.clone()], output: tmp.join("bundle.tar.zst")? }
+                archive_defaults(mut opts)
+                provide { std.sys.Stdio.Capture } { run_archive(opts)? }
+                let unpack = std.sys.command("tar")
+                unpack.args = ["--zstd", "-xf", opts.output.clone(), "-C", dest.clone()]
+                let _ = std.sys.Process.run(unpack)?
+                assert !std.sys.Fs.exists("$dest/.env")?
+                if files {
+                    assert std.sys.Fs.read_text("$dest/main.go")? == "package main\n"
+                    assert std.sys.Fs.read_text("$dest/src/custom file.ext")? == "plain text\n"
+                    assert std.sys.Fs.read_text("$dest/--help")? == "not an option\n"
+                    assert !std.sys.Fs.exists("$dest/export.txt")?
+                } else {
+                    let export = std.sys.Fs.read_text("$dest/export.txt")?
+                    assert export.contains("<<<FILE: \"src/custom file.ext\">>>\nplain text\n<<<END FILE>>>")
+                    assert export.contains("<<<FILE: \"--help\">>>") && !export.contains("secret")
+                    assert !std.sys.Fs.exists("$dest/main.go")?
+                }
+                assert std.sys.Fs.exists("$dest/.promptcat/tools.py")? == ai
+                if ai {
+                    let project = ai_test_manifest(dest)?
+                    assert project.file_count == 3 && project.patches.len() == 1
+                    let patch = std.sys.Fs.read_text("$dest/${project.patches[0].path}")?
+                    assert patch.contains("+package main") && !patch.contains(".env")
+                }
+            }
+        }
+    }
+}

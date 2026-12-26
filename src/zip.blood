@@ -1,0 +1,117 @@
+namespace promptcat
+
+fn validate_zip_path(name: str) fails { Problem } {
+    if name.is_empty() || name.len() > 65535 || name == "." || name == ".." ||
+        name.starts_with("/") || name.ends_with("/") || name.contains("//") ||
+        name.starts_with("./") || name.contains("/./") || name.ends_with("/.") ||
+        name.starts_with("../") || name.contains("/../") || name.ends_with("/..") ||
+        name.contains("\\") || name.contains(":") || name.contains("\x00") || name.contains("\r") || name.contains("\n") {
+        fail Problem { message: "unsafe ZIP entry path: ${std.json.encode(name)}" }
+    }
+}
+
+// Only the central directory and duplicate-name set span entries. Both the
+// deflater and the local header reuse their buffers for the next file.
+struct ZipWriter {
+    seen: Set<str> = Set.new<str>()
+    scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
+    compressed: Vec<u8> = []
+    header: std.bytes.Bytes = std.bytes.Bytes.new()
+    directory: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+}
+
+const ZIP32_LIMIT: u64 = 0xffffffff
+
+fn zip32(n: u64) -> u32 { std.num.min(n, ZIP32_LIMIT).to_u32() }
+
+// ZIP64 extra fields supply only the values whose normal header fields
+// carry a sentinel. The local extra never includes the entry's own offset.
+fn zip_extra(mut header: std.bytes.Bytes, sizes: bool, size: u64, compressed: u64, offset: u64) {
+    let length: u16 = if sizes { 16 } else { 0 }
+    if offset >= ZIP32_LIMIT { length += 8 }
+    if length == 0 { return }
+    header.push_u16_le(1)
+    header.push_u16_le(length)
+    if sizes {
+        header.push_u64_le(size)
+        header.push_u64_le(compressed)
+    }
+    if offset >= ZIP32_LIMIT { header.push_u64_le(offset) }
+}
+
+fn ZipWriter.write(mut z: ZipWriter, output: std.sys.AtomicFile, name: str, data: [u8], mode: u16)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !z.seen.insert(name.clone()) { fail Problem { message: "duplicate ZIP entry: $name" } }
+    z.compressed.clear()
+    let compressed = std.compress.deflate.deflate_with_scratch_into(data, mut z.scratch, mut z.compressed)
+    let size = data.len()
+    let sizes = size >= ZIP32_LIMIT || compressed >= ZIP32_LIMIT
+    let large_offset = z.offset >= ZIP32_LIMIT
+    let version: u16 = if sizes || large_offset { 45 } else { 20 }
+    let local_extra: u16 = if sizes { 20 } else { 0 }
+    let central_extra = if large_offset { if sizes { 28u16 } else { 12u16 } } else { local_extra }
+    z.header.clear()
+    z.header.push_u32_le(0x04034b50)
+    z.header.push_u16_le(version)
+    z.header.push_u16_le(0x0800) // UTF-8 names
+    z.header.push_u16_le(8) // raw DEFLATE
+    z.header.push_u16_le(0)
+    z.header.push_u16_le(33) // DOS date: 1980-01-01
+    z.header.push_u32_le(std.hash.crc32(data))
+    z.header.push_u32_le(if sizes { 0xffffffff } else { compressed.to_u32() })
+    z.header.push_u32_le(if sizes { 0xffffffff } else { size.to_u32() })
+    z.header.push_u16_le(name.len().to_u16())
+
+    z.directory.push_u32_le(0x02014b50)
+    z.directory.push_u16_le(0x0300 | version) // Unix creator
+    z.directory.push_bytes(z.header.view_of()[4..z.header.len()])
+    z.directory.push_u16_le(central_extra)
+    z.directory.push_u16_le(0) // comment length
+    z.directory.push_u16_le(0) // starting disk
+    z.directory.push_u16_le(0) // internal attributes
+    let permissions = (mode & 0o777).to_u32()
+    let readonly: u32 = if (permissions & 0o200) == 0 { 1 } else { 0 }
+    z.directory.push_u32_le(((0o100000 | permissions) << 16) | readonly)
+    z.directory.push_u32_le(zip32(z.offset))
+    z.directory.push_str(name)
+    zip_extra(mut z.directory, sizes, size, compressed, z.offset)
+
+    z.header.push_u16_le(local_extra)
+    z.header.push_str(name)
+    zip_extra(mut z.header, sizes, size, compressed, 0)
+    output.write_all(z.header.view_of())?
+    output.write_all(z.compressed)?
+    z.offset += z.header.len() + compressed
+}
+
+fn ZipWriter.finish(mut z: ZipWriter, output: std.sys.AtomicFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = z.seen.len()
+    let length = z.directory.len()
+    if count >= 65535 || length >= ZIP32_LIMIT || z.offset >= ZIP32_LIMIT {
+        z.directory.push_u32_le(0x06064b50) // ZIP64 end of central directory
+        z.directory.push_u64_le(44)
+        z.directory.push_u16_le(0x032d)
+        z.directory.push_u16_le(45)
+        z.directory.push_u32_le(0)
+        z.directory.push_u32_le(0)
+        z.directory.push_u64_le(count)
+        z.directory.push_u64_le(count)
+        z.directory.push_u64_le(length)
+        z.directory.push_u64_le(z.offset)
+        z.directory.push_u32_le(0x07064b50) // ZIP64 locator
+        z.directory.push_u32_le(0)
+        z.directory.push_u64_le(z.offset + length)
+        z.directory.push_u32_le(1)
+    }
+    let count16 = std.num.min(count, 65535).to_u16()
+    z.directory.push_u32_le(0x06054b50)
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(count16)
+    z.directory.push_u16_le(count16)
+    z.directory.push_u32_le(zip32(length))
+    z.directory.push_u32_le(zip32(z.offset))
+    z.directory.push_u16_le(0)
+    output.write_all(z.directory.view_of())?
+}

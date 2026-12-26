@@ -1,0 +1,101 @@
+namespace promptcat
+
+priv fn source_fixtures(files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in files {
+        if (try std.path.parent(path)) is .Ok(parent) { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.write_text(path, "content\n")?
+    }
+}
+
+test "recursive glob consumes zero or more complete directories" {
+    assert glob_matches("cmd/**/*.go", "cmd/main.go")
+    assert glob_matches("cmd/**/*.go", "cmd/promptcat/promptcat.go")
+    assert glob_matches("./cmd/**/*.go", "cmd/a/b/c.go")
+    assert !glob_matches("cmd/**/*.go", "cmd/promptcat/promptcat.txt")
+    assert !glob_matches("cmd/**/*.go", "pkg/promptcat.go")
+    assert !glob_matches("cmd/**/*.go", "cmd//a.go")
+    assert !glob_matches("cmd/*.go", "cmd/a/b.go")
+    assert glob_matches("p**x?*", "p/a/bxé")
+    assert !glob_matches("p**x?*", "p/a/bx/q")
+    assert glob_matches("**/a*/**/b?.[ch]", "aa/x/aa/bé.c")
+    assert glob_matches("**/a*/**/b?.[ch]", "aa/bé.h")
+    assert glob_matches("**/[abc]*.md", "./a.md")
+}
+
+test "glob classes, ranges, Unicode and literal punctuation" {
+    assert glob_matches("src/[ab].go", "src/a.go")
+    assert glob_matches("src/[ab].go", "src/b.go")
+    assert !glob_matches("src/[ab].go", "src/c.go")
+    assert glob_matches("src/[a-z].go", "src/z.go")
+    assert !glob_matches("src/[a-z].go", "src/1.go")
+    assert !glob_matches("src/[!a].go", "src/a.go")
+    assert glob_matches("src/[!a].go", "src/b.go")
+    assert glob_matches("src/[^a].go", "src/☃.go")
+    assert glob_matches("[α-ω]?.(a+b)", "β界.(a+b)")
+    assert glob_matches(r#"[\d][\S][\w\-]"#, "9é-")
+    assert glob_matches(r#"[\x41-\x5a][\x{3b1}][\141]"#, "Zαa")
+    assert !glob_matches("*.go", "a.bgo")
+    for pattern in ["src/[abc.go", "[]", "[!]", "[z-a]", r#"[\q]"#, r#"[\x{}]"#] {
+        assert !valid_glob(pattern)
+        assert !glob_matches(pattern, "src/a.go")
+    }
+}
+
+test "ignored names match any entire path segment case insensitively" {
+    let skip: Vec<str> = [".git", "node_modules", "dist"]
+    assert !ignored_path("cmd/promptcat/promptcat.go", skip)
+    assert !ignored_path("build/distribution/output.txt", skip)
+    assert ignored_path(".git/config", skip)
+    assert ignored_path("web/node_modules/react/index.js", skip)
+    assert ignored_path("build/DIST/output.txt", skip)
+}
+
+test "extension dispatch, overlap and literal inputs preserve first input order" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        source_fixtures(["top.go", "nested/file.go", "nested/third.go", "other.txt", "nested/file.GO", "vendor/child.go"])?
+        let files = expand(["**.go"], [], ["vendor"])?
+        assert files == ["nested/file.go", "nested/third.go", "top.go"]
+        let mixed = expand(["other.txt", "**.go", "nested/*.go", "**", "top.go"], ["**/third.go"], ["vendor"])?
+        assert mixed == ["other.txt", "nested/file.go", "top.go", "nested/file.GO"]
+        assert expand(["./top.go", "other.txt"], ["top.go"], [])? == ["other.txt"]
+    }
+}
+
+test "absolute globs exclude matches at all depths and prune repositories" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        source_fixtures(["/tree/a.txt", "/tree/b.txt", "/tree/excluded/drop.txt", "/tree/app/excluded/drop.txt",
+                         "/tree/apps/keep/main.go", "/tree/apps/drop/main.go", "/tree/apps/drop/nested/child.go"])?
+        assert expand(["/tree/*.txt"], [], [])? == ["/tree/a.txt", "/tree/b.txt"]
+        assert expand(["/tree/**/*.txt"], ["/tree/**/excluded/*.txt"], [])? == ["/tree/a.txt", "/tree/b.txt"]
+        assert expand_pruned(["/tree/**.go"], [], [], ["/tree/apps/drop"])? == ["/tree/apps/keep/main.go"]
+    }
+}
+
+test "glob traversal skips links and refuses a symlinked parent root" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        source_fixtures(["real.go", "outside.go", "outside/sub/secret.go"])?
+        std.sys.Fs.symlink("outside.go", "linked.go")?
+        std.sys.Fs.symlink("outside", "link")?
+        assert expand(["*.go"], [], [])? == ["outside.go", "real.go"]
+        assert expand(["link/sub/*.go"], [], [])?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Skipping (symlink glob root): link/sub/*.go")
+    }
+}
+
+test "invalid inclusion warns and continues but invalid exclusion fails" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert expand(["bad[", "keep.txt"], [], [])? == ["keep.txt"]
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Skipping (bad pattern): bad[")
+        assert (try expand(["keep.txt"], ["[!]"], [])).is_err()
+    }
+}
+
+test "recursive glob reaches a deep leaf without keeping directories open" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let path = "root"
+        for _ in 0..100 { path.push("/deep") }
+        path.push("/leaf.txt")
+        source_fixtures([path.clone()])?
+        assert expand(["root/**/*.txt"], [], [])? == [move path]
+    }
+}

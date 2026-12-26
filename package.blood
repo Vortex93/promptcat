@@ -1,0 +1,5 @@
+Package {
+    name: "promptcat"
+    entry: "promptcat.main"
+    toolchain: "0.0.23"
+}

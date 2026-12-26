@@ -1,0 +1,254 @@
+namespace promptcat
+
+// Each repository gets its own NUL-delimited check-ignore request. Keep tracked
+// files visible, including those tracked before an ignore rule was added.
+priv struct IgnoreBatch {
+    directory: str
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn repository_batch(directory: str, kind: std.sys.FileKind, mut batches: Vec<IgnoreBatch>) -> u64 fails { Problem } {
+    if kind is .Symlink | .Other {
+        fail Problem { message: "cannot safely apply Git ignore rules in $directory: invalid .git entry" }
+    }
+    batches.push(IgnoreBatch { directory: directory.clone() })
+    batches.len() - 1
+}
+
+priv fn enclosing_repository(root: str, mut batches: Vec<IgnoreBatch>) -> Option<u64> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let current = root.clone()
+    while true {
+        let marker = std.path.join(current, ".git")
+        try {
+            let kind = std.sys.Fs.lstat(marker)?.kind
+            return .Some(repository_batch(current, kind, mut batches)?)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                current = std.path.parent_in(std.path.host_flavor(), current) ?? return .None
+            },
+            _ => ?,
+        }
+    }
+    .None
+}
+
+priv fn queue_ignore(mut batch: IgnoreBatch, path: str) {
+    let start = if batch.directory.ends_with("/") { batch.directory.len() } else { batch.directory.len() + 1 }
+    // A leading colon introduces Git pathspec magic, even on stdin.
+    if path.byte(start) == ':' { batch.input.push_str("./") }
+    batch.input.push_str(path[start..])
+    batch.input.push_byte(0)
+}
+
+priv fn git_ignored(batches: Vec<IgnoreBatch>) -> Set<str> needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let ignored = Set.new<str>()
+    for batch in batches {
+        if batch.input.is_empty() { continue }
+        let cmd = std.sys.command("git")
+        // Pin the discovered repository. An invalid nested .git must not cause
+        // Git to silently fall back to the enclosing repository's rules.
+        cmd.args = ["-C", batch.directory.clone(), "--git-dir=.git", "--work-tree=.", "check-ignore", "-z", "--stdin"]
+        let child = try { std.sys.spawn_stdin(cmd)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail Problem { message: "Git is required to apply ignore rules: git not found" },
+            std.sys.IoError { kind: .Denied, .. } => fail Problem { message: "Git is required to apply ignore rules: cannot execute git" },
+            _ => ?,
+        }
+        let sent = try child.write_all(batch.input)
+        let out = child.close()?
+        if !(out.status is .Code { code: 0 } | .Code { code: 1 }) {
+            fail Problem { message: "apply Git ignore rules in ${batch.directory}: ${out.stderr.trim()}" }
+        }
+        sent?
+        let start: u64 = 0
+        while start < out.stdout.len() {
+            let end = std.bytes.find_byte(out.stdout, start, out.stdout.len(), 0)
+            if end == out.stdout.len() {
+                fail Problem { message: "apply Git ignore rules in ${batch.directory}: invalid check-ignore response" }
+            }
+            if out.stdout[start..end].starts_with("./") { start += 2 }
+            let full = std.text.with_capacity(batch.directory.len() + 1 + end - start)
+            full.push(batch.directory)
+            if !full.ends_with("/") { full.push("/") }
+            full.push(out.stdout[start..end])
+            let _ = ignored.insert(move full)
+            start = end + 1
+        }
+    }
+    ignored
+}
+
+// A rule's base is the byte offset just after its directory in root-relative
+// paths. The walk pushes rules on entry and drops them on leaving the directory.
+priv struct IgnoreRule {
+    pattern: str
+    base: u64
+    basename: bool
+    directory: bool
+    ignore: bool
+}
+
+priv fn parse_ignore_rule(text: str, lo: u64, hi: u64, base: u64) -> Option<IgnoreRule> {
+    let line = text[lo..hi]
+    if line.is_empty() || line.starts_with("#") { return .None }
+    let ignore = !line.starts_with("!")
+    let start: u64 = if ignore { 0 } else { 1 }
+    let end = line.len()
+    // Strip unescaped trailing spaces, not spaces quoted by an odd run of '\'.
+    while end > start && line.byte(end - 1) == ' ' {
+        let i = end - 1
+        while i > start && line.byte(i - 1) == '\\' { i -= 1 }
+        if (end - 1 - i) % 2 == 1 { break }
+        end -= 1
+    }
+    let directory = end > start && line.byte(end - 1) == '/'
+    if directory { end -= 1 }
+    let anchored = end > start && line.byte(start) == '/'
+    if anchored { start += 1 }
+    if end <= start { return .None }
+    let pattern = line[start..end]
+    .Some(IgnoreRule {
+        pattern: pattern.clone(), base, directory, ignore,
+        basename: !anchored && !pattern.contains("/"),
+    })
+}
+
+priv fn load_ignore_rules(mut rules: Vec<IgnoreRule>, dir: str, relative: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = std.path.join(dir, ".gitignore")
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File { fail Problem { message: "not a regular file: $path" } }
+    let data = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, info.len + 1, mut data)? != info.len {
+        fail Problem { message: "ignore file changed size while reading: $path; retry the export" }
+    }
+    let text = data.into_str() ?? fail Problem { message: "parse $path: invalid UTF-8" }
+    let base: u64 = if relative.is_empty() { 0 } else { relative.len() + 1 }
+    let at: u64 = if std.bytes.starts_with(text, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        if parse_ignore_rule(text, start, end, base) is .Some(rule) { rules.push(move rule) }
+    }
+}
+
+priv fn standalone_ignored(rules: Vec<IgnoreRule>, relative: str, name: str, directory: bool) -> bool {
+    let i = rules.len()
+    while i > 0 {
+        i -= 1
+        let rule = rules[i]
+        if rule.directory && !directory { continue }
+        let path: view str = if rule.basename { name } else { relative[rule.base..] }
+        if ignore_matches(rule.pattern, path) { return rule.ignore }
+    }
+    false
+}
+
+priv fn ignore_character_class(name: [u8], c: u8) -> bool {
+    if name.eq("digit") { return std.text.is_ascii_digit(c) }
+    if name.eq("alnum") { return std.text.is_ascii_alnum(c) }
+    if name.eq("alpha") { return std.text.is_ascii_alpha(c) }
+    if name.eq("blank") { return c == ' ' || c == '\t' }
+    if name.eq("cntrl") { return c < 32 || c == 127 }
+    if name.eq("graph") { return c > 32 && c < 127 }
+    if name.eq("lower") { return std.text.is_ascii_lower(c) }
+    if name.eq("print") { return c >= 32 && c < 127 }
+    if name.eq("punct") { return c > 32 && c < 127 && !std.text.is_ascii_alnum(c) }
+    if name.eq("space") { return std.text.is_ascii_space(c) }
+    if name.eq("upper") { return std.text.is_ascii_upper(c) }
+    name.eq("xdigit") && std.text.is_ascii_hexdigit(c)
+}
+
+// Returns the offset after a matching bracket expression, or zero on mismatch.
+priv fn ignore_bracket(p: [u8], start: u64, c: u8) -> u64 {
+    let i = start + 1
+    let negate = i < p.len() && (p[i] == '!' || p[i] == '^')
+    if negate { i += 1 }
+    let first = i
+    let matched = false
+    while i < p.len() {
+        if i > first && p[i] == ']' {
+            return if matched != negate { i + 1 } else { 0 }
+        }
+        if p[i..].starts_with("[:") {
+            let end = p.find(i + 2, p.len(), ":]")
+            if end == p.len() { return 0 }
+            matched = matched || ignore_character_class(p[i + 2..end], c)
+            i = end + 2
+            continue
+        }
+        if p[i] == '\\' && i + 1 < p.len() { i += 1 }
+        let low = p[i]
+        i += 1
+        if i + 1 < p.len() && p[i] == '-' && p[i + 1] != ']' {
+            i += 1
+            if p[i] == '\\' && i + 1 < p.len() { i += 1 }
+            matched = matched || (c >= low && c <= p[i])
+            i += 1
+        } else {
+            matched = matched || c == low
+        }
+    }
+    0
+}
+
+// Git wildmatch is byte-oriented, unlike command-line globs. Backtrack to the
+// most recent star in a component, or to a whole-component **/ at a slash.
+priv fn ignore_matches(p: [u8], path: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: u64 = 0
+    let retry: u64 = 0
+    let deep: u64 = 0
+    let next_dir: u64 = 0
+    while true {
+        if i < p.len() && p[i] == '*' {
+            let begin = i
+            while i < p.len() && p[i] == '*' { i += 1 }
+            if i - begin >= 2 && (begin == 0 || p[begin - 1] == '/') {
+                if i == p.len() { return true }
+                if p[i] == '/' {
+                    i += 1
+                    deep = i
+                    next_dir = j
+                    star = 0
+                    continue
+                }
+            }
+            star = i
+            retry = j
+            continue
+        }
+        if i == p.len() && j == path.len() { return true }
+        if i < p.len() && j < path.len() {
+            let ch = path[j]
+            let after: u64 = if p[i] == '[' && ch != '/' {
+                ignore_bracket(p, i, ch)
+            } else if p[i] == '\\' {
+                if i + 1 < p.len() && p[i + 1] == ch { i + 2 } else { 0 }
+            } else if (p[i] == '?' && ch != '/') || p[i] == ch {
+                i + 1
+            } else { 0 }
+            if after != 0 {
+                if ch == '/' { star = 0 }
+                i = after
+                j += 1
+                continue
+            }
+        }
+        if star != 0 && retry < path.len() && path[retry] != '/' {
+            retry += 1
+            i = star
+            j = retry
+            continue
+        }
+        if deep == 0 { return false }
+        let slash = path.find_byte(next_dir, path.len(), '/')
+        if slash == path.len() { return false }
+        next_dir = slash + 1
+        j = next_dir
+        i = deep
+        star = 0
+    }
+    false
+}

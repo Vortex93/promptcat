@@ -1,0 +1,50 @@
+namespace promptcat
+
+fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let full = if std.path.is_abs_in(flavor, path) { std.path.normalize_in(flavor, path) }
+        else { std.path.normalize_in(flavor, std.path.join_in(flavor, std.sys.Fs.resolve(".")?, path)) }
+    if std.os.target() is .Windows { return full.replace("\\", "/") }
+    full
+}
+
+// Inspect the spelling supplied by the caller, before folding any link/.. pairs.
+fn has_symlink(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let current = path.clone()
+    while !current.is_empty() && current != "." && !std.path.is_root_in(flavor, current) {
+        if std.sys.Fs.lstat(current)?.kind is .Symlink {
+            if std.os.target() is .MacOs && (current == "/tmp" || current == "/etc" || current == "/var") {
+                return std.sys.Fs.resolve(current)? != "/private$current"
+            }
+            return true
+        }
+        current = std.path.parent_in(flavor, current) ?? ""
+    }
+    false
+}
+
+fn ext(path: str) -> str {
+    let name = std.path.file_name_view_in(std.path.host_flavor(), path) ?? ""
+    if std.bytes.rfind_byte(name, 46) is .Some(dot) { return std.text.lower(name[dot..name.len()]) }
+    ""
+}
+
+fn binary_extension(suffix: str) -> bool {
+    match suffix {
+        ".jpg" | ".jpeg" | ".png" | ".gif" | ".webp" | ".bmp" | ".ico" | ".pdf" | ".zip" |
+        ".gz" | ".tar" | ".7z" | ".rar" | ".exe" | ".dll" | ".so" | ".bin" | ".woff" |
+        ".woff2" | ".ttf" | ".otf" | ".mp3" | ".mp4" | ".mov" | ".avi" | ".mkv" | ".webm" => true,
+        _ => false,
+    }
+}
+
+fn probably_text(data: [u8]) -> bool {
+    let n = std.num.min(data.len(), 8000)
+    let controls = 0u64
+    for b in data[0..n] {
+        if b == 0 { return false }
+        if b < 32 && b != 9 && b != 10 && b != 13 && b != 12 && b != 8 { controls = controls + 1 }
+    }
+    n == 0 || controls * 50 < n
+}

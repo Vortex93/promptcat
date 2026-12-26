@@ -1,0 +1,229 @@
+namespace promptcat
+
+priv struct ArchiveCandidate { relative: str, ignored: bool }
+priv struct ArchiveWalk {
+    pending: Vec<ArchiveCandidate> = []
+    skipped: Vec<Skipped> = []
+    excluded: Vec<str> = []
+    rules: Vec<IgnoreRule> = []
+    batches: Vec<IgnoreBatch> = []
+}
+
+priv fn archive_reject(mut skipped: Vec<Skipped>, opts: Options, move path: str, move reason: str) needs { std.sys.Stdio } {
+    if opts.explain || opts.verbose { std.sys.Stdio.eprintln("Skipping ($reason): $path") }
+    skipped.push(Skipped { path, reason })
+}
+
+// Walk ignored subtrees too: a nested repository owns its own ignore rules.
+// Explicitly excluded repositories and ignored directory names are pruned.
+priv fn archive_walk(dir: str, relative: str, output: str, opts: Options, parent: Option<u64>, blocked: bool, mut walk: ArchiveWalk)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let owner = parent
+    let has_ignore = false
+    for entry in entries {
+        if entry.name == ".git" && !relative.is_empty() {
+            owner = .Some(repository_batch(dir, entry.kind, mut walk.batches)?)
+        }
+        if entry.name == ".gitignore" && entry.kind == .File { has_ignore = true }
+    }
+    let inherited = walk.rules.len()
+    if owner.is_none() && !blocked && has_ignore {
+        load_ignore_rules(mut walk.rules, dir, relative)?
+    }
+    for entry in entries {
+        let rel = std.path.join(relative, entry.name)
+        if walk.excluded.contains(".") || walk.excluded.contains(rel) {
+            archive_reject(mut walk.skipped, opts, move rel, "excluded repository")
+            continue
+        }
+        if entry.kind == .Dir {
+            let name = std.text.lower(entry.name)
+            if name == ".git" || opts.ignored.contains(name) {
+                archive_reject(mut walk.skipped, opts, move rel, "ignored directory")
+                continue
+            }
+            let hidden = owner.is_none() && (blocked || standalone_ignored(walk.rules, rel, entry.name, true))
+            let child = std.path.join(dir, entry.name)
+            archive_walk(child, rel, output, opts, owner, hidden, mut walk)?
+            continue
+        }
+        if entry.kind != .File {
+            let reason = if entry.kind == .Symlink { "symlink" } else { "non-regular file" }
+            archive_reject(mut walk.skipped, opts, move rel, move reason)
+            continue
+        }
+        let path = std.path.join(dir, entry.name)
+        if path == output {
+            archive_reject(mut walk.skipped, opts, move rel, "archive output")
+            continue
+        }
+        if owner is .Some(index) { queue_ignore(mut walk.batches[index], path) }
+        let ignored = owner.is_none() && (blocked || standalone_ignored(walk.rules, rel, entry.name, false))
+        walk.pending.push(ArchiveCandidate { relative: move rel, ignored })
+    }
+    walk.rules.truncate(inherited)
+}
+
+// A path gets exactly one rejection reason. User patterns only narrow the
+// safe text selection; even an explicit match cannot opt out of safety checks.
+fn select_archive(root: str, output: str, opts: Options) -> Selection
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if has_symlink(root)? { fail Problem { message: "archive root must not be a symlink: $root" } }
+    let walk = ArchiveWalk {}
+    for path in opts.excluded_repos { walk.excluded.push(std.path.normalize(path)) }
+    let owner = enclosing_repository(root, mut walk.batches)?
+    archive_walk(root, "", output, opts, owner, false, mut walk)?
+    let ignored = git_ignored(walk.batches)?
+    let patterns = Vec.new<str>()
+    for pattern in opts.patterns {
+        let clean = std.path.normalize(pattern)
+        if clean.starts_with("/") { patterns.push(clean[1..].clone()) }
+        else { patterns.push(move clean) }
+    }
+    let files = Vec.new<str>()
+    let data = std.bytes.Bytes.new()
+    for candidate in move walk.pending {
+        let path = std.path.join(root, candidate.relative)
+        let reason = if candidate.ignored || ignored.contains(path) { "gitignore" }
+            else { archive_file_reason(path, candidate.relative, opts.max_size, mut data)? }
+        if reason.is_empty() {
+            let matched = for pattern in patterns {
+                if glob_matches(pattern, candidate.relative) { break true }
+            } else { false }
+            if matched {
+                files.push(move candidate.relative)
+                continue
+            }
+            reason = "pattern mismatch"
+        }
+        archive_reject(mut walk.skipped, opts, move candidate.relative, move reason)
+    }
+    files.sort()
+    walk.skipped.sort_by { a, b => a.path.cmp(b.path) }
+    Selection { files, skipped: move walk.skipped }
+}
+
+priv fn sensitive_archive_path(relative: str, suffix: str) -> bool {
+    let lower = std.text.lower(relative)
+    let start: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(lower, start, lower.len(), '/')
+        match lower[start..end] {
+            ".ssh" | ".aws" | ".gnupg" | ".kube" => return true,
+            _ => (),
+        }
+        if end == lower.len() { break }
+        start = end + 1
+    }
+    let name = lower[start..]
+    match name {
+        ".git" | ".netrc" | ".npmrc" | ".pypirc" | ".htpasswd" | ".pgpass" => return true,
+        _ => (),
+    }
+    match suffix {
+        ".pem" | ".key" | ".p12" | ".pfx" | ".kdbx" => return true,
+        _ => (),
+    }
+    if name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("id_ecdsa") { return true }
+    if name.contains("credential") || name.contains("secret") || name.contains("password") || name.contains("token") { return true }
+    !name.ends_with(".example") && !name.ends_with(".sample") && (name.ends_with(".env") || name.contains(".env."))
+}
+
+priv fn archive_media_extension(suffix: str) -> bool {
+    match suffix {
+        ".svg" | ".svgz" | ".tif" | ".tiff" | ".avif" | ".heic" | ".heif" | ".psd" | ".eps" |
+        ".m4v" | ".mpeg" | ".mpg" | ".wmv" | ".flv" | ".wav" | ".ogg" | ".oga" | ".opus" |
+        ".flac" | ".m4a" | ".aac" | ".aiff" | ".wma" | ".eot" | ".tgz" | ".zst" | ".xz" |
+        ".bz2" | ".jar" | ".war" | ".ear" => true,
+        _ => binary_extension(suffix),
+    }
+}
+
+priv fn private_key_content(data: [u8]) -> bool {
+    let at: u64 = 0
+    while at < data.len() {
+        let start = data.find(at, data.len(), "-----BEGIN ")
+        if start == data.len() { break }
+        at = start + 11
+        while at < data.len() {
+            if data[at..].starts_with("PRIVATE KEY-----") { return true }
+            let word = at
+            while at < data.len() && (std.text.is_ascii_upper(data[at]) || std.text.is_ascii_digit(data[at])) { at += 1 }
+            if word == at || at == data.len() || data[at] != ' ' { break }
+            at += 1
+        }
+    }
+    false
+}
+
+priv fn svg_content(data: [u8]) -> bool {
+    let at: u64 = 0
+    while at < data.len() {
+        let decoded = std.bytes.decode_utf8_at(data, at) ?? return false
+        if !std.text.is_whitespace(decoded.c) { break }
+        at += decoded.len
+    }
+    if at + 4 > data.len() { return false }
+    if data.eq_ignore_ascii_case(at, at + 4, "<svg") { return true }
+    if at + 5 > data.len() || !data.eq_ignore_ascii_case(at, at + 5, "<?xml") { return false }
+    at += 5
+    while at + 4 <= data.len() {
+        at = data.find_byte(at, data.len(), '<')
+        if at + 4 > data.len() { break }
+        if data.eq_ignore_ascii_case(at, at + 4, "<svg") { return true }
+        at += 1
+    }
+    false
+}
+
+priv fn archive_media_content(data: [u8]) -> bool {
+    if svg_content(data) || data.starts_with("%PDF-") || data.starts_with("BM") || data.starts_with("GIF87a") || data.starts_with("GIF89a") ||
+        data.starts_with(b"\x00\x00\x01\x00") || data.starts_with(b"\x00\x00\x02\x00") || data.starts_with(b"\x89PNG\r\n\x1a\n") ||
+        data.starts_with(b"\xff\xd8\xff") || data.starts_with("ID3") || data.starts_with(b"MThd\x00\x00\x00\x06") ||
+        data.starts_with(b"\x1a\x45\xdf\xa3") || data.starts_with(b"\x00\x01\x00\x00") || data.starts_with("OTTO") ||
+        data.starts_with("ttcf") || data.starts_with("wOFF") || data.starts_with("wOF2") || data.starts_with(b"\x1f\x8b\x08") ||
+        data.starts_with(b"PK\x03\x04") || data.starts_with(b"7z\xbc\xaf\x27\x1c") || data.starts_with(b"Rar!\x1a\x07") ||
+        data.starts_with(b"\x28\xb5\x2f\xfd") || data.starts_with(b"\xfd7zXZ\x00") || (data.len() >= 262 && data[257..262].eq("ustar")) {
+        return true
+    }
+    if data.len() < 12 { return false }
+    if data.starts_with("RIFF") && (data[8..].starts_with("WEBPVP") || data[8..12].eq("AVI ") || data[8..12].eq("WAVE")) { return true }
+    if data.starts_with("FORM") && data[8..12].eq("AIFF") { return true }
+    if data[4..8].eq("ftyp") {
+        let size = data.load_u32_be(0).to_u64()
+        if size <= 512 && size <= data.len() && size % 4 == 0 {
+            let at: u64 = 8
+            while at < size {
+                if at != 12 && data[at..at + 3].eq("mp4") { return true }
+                at += 4
+            }
+        }
+    }
+    false
+}
+
+priv fn archive_content_reason(data: [u8]) -> str {
+    if private_key_content(data) { return "private key content" }
+    if archive_media_content(data) { return "media or archive content" }
+    if data.find_byte(0, data.len(), 0) != data.len() || !probably_text(data) { return "binary content" }
+    if !std.bytes.is_valid_utf8(data) { return "non-UTF-8 text" }
+    ""
+}
+
+priv fn archive_file_reason(path: str, relative: str, max_size: u64, mut data: std.bytes.Bytes) -> str
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let suffix = ext(relative)
+    if sensitive_archive_path(relative, suffix) { return "sensitive path" }
+    if archive_media_extension(suffix) { return "media or binary extension" }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move fd)?
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File { return "non-regular file" }
+    if max_size > 0 && info.len > max_size { return "too large" }
+    data.clear()
+    if std.sys.Fs.read_at(fd, 0, info.len + 1, mut data)? != info.len {
+        fail Problem { message: "archive source changed size while reading: $relative; retry the export" }
+    }
+    archive_content_reason(data)
+}

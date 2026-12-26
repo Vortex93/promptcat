@@ -2,9 +2,9 @@
 
 ## Development Setup
 
-- Install Go `1.27` or newer
+- Install Blood `0.0.23`, Clang 16+ and Python 3
 - Clone the repository
-- Run `go test ./...` before opening a pull request
+- Run the [development checks](README.md#development) before opening a pull request
 
 Optional local task shortcuts:
 
@@ -19,4 +19,4 @@ Optional local task shortcuts:
 - Keep changes focused and easy to review
 - Add or update tests when behavior changes
 - Update `README.md` and CLI help text when install or usage changes
-- Verify `go test ./...` passes before submitting
+- Verify the native tests and archive integration tests pass before submitting

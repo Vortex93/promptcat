@@ -1,0 +1,71 @@
+namespace promptcat
+
+test "auto selects Blood and Go projects, root docs and workflows but not lockfiles or links" {
+    provide { std.sys.MemFs } {
+        source_fixtures(["README.md", "go.mod", "go.sum", "cmd/project/main.go", "node_modules/library/index.go",
+                         "package.blood", "src/entry.blood", "src/README.md", ".blood/cache/generated.blood",
+                         "workspace.blood", ".github/workflows/test.yml", "vendor/ignored.blood"])?
+        std.sys.Fs.symlink("src/entry.blood", "linked.blood")?
+        std.sys.Fs.symlink("src", "linked")?
+        assert auto_files([])? == [".github/workflows/test.yml", "README.md", "cmd/project/main.go", "go.mod",
+                                    "package.blood", "src/entry.blood", "workspace.blood"]
+    }
+}
+
+test "auto includes Vue and TypeScript configs without enabling unrelated templates" {
+    provide { std.sys.MemFs } {
+        source_fixtures(["package-lock.json", "src/App.vue", "src/main.ts", "tsconfig.json", "vite.config.ts", "index.html"])?
+        std.sys.write_text("package.json", r#"{"dependencies":{"vue":"^3.0.0"},"devDependencies":{"typescript":"^5.0.0"}}"#)?
+        assert auto_files([])? == ["package.json", "src/App.vue", "src/main.ts", "tsconfig.json", "vite.config.ts"]
+    }
+}
+
+test "auto enables Angular templates only on a manifest dependency or project marker" {
+    provide { std.sys.MemFs } {
+        source_fixtures(["app/index.html", "app/style.scss", "app/main.ts"])?
+        std.sys.write_text("package.json", r#"{"dependencies":{"@angular/core":"1"}} trailing"#)?
+        assert auto_files([])? == ["app/main.ts", "package.json"]
+        std.sys.write_text("package.json", r#"{"devDependencies":{"@Angular/Core":"^18.0"}}"#)?
+        assert auto_files([])? == ["app/index.html", "app/main.ts", "app/style.scss", "package.json"]
+        std.sys.Fs.remove("package.json")?
+        std.sys.write_text("angular.json", "{}")?
+        assert auto_files([])? == ["angular.json", "app/index.html", "app/main.ts", "app/style.scss"]
+    }
+}
+
+test "auto combines mixed stacks and prunes custom directories" {
+    provide { std.sys.MemFs } {
+        source_fixtures(["Cargo.lock", "Cargo.toml", "cmd/main.go", "go.mod", "package.json", "Src/index.ts",
+                         "Src/lib.rs", "target/build.rs"])?
+        assert auto_files(["src"])? == ["Cargo.toml", "cmd/main.go", "go.mod", "package.json"]
+    }
+}
+
+test "auto skips Python environments and caches" {
+    provide { std.sys.MemFs } {
+        source_fixtures(["main.py", "pyproject.toml"])?
+        for dir in [".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".pixi"] {
+            source_fixtures(["$dir/dependency.py"])?
+        }
+        assert auto_files([])? == ["main.py", "pyproject.toml"]
+    }
+}
+
+test "auto keeps root documentation regardless of stack-specific extension" {
+    provide { std.sys.MemFs } {
+        source_fixtures(["README.html", "app/README.html", "app/index.html", "license.txt"])?
+        assert auto_files([])? == ["README.html", "license.txt"]
+    }
+}
+
+test "auto recognizes standalone source extensions and mixed manifests case insensitively" {
+    provide { std.sys.MemFs } {
+        let files: Vec<str> = ["App.csproj", "App.kt", "App.sln", "App.swift", "Dockerfile", "Gemfile", "Main.java",
+            "Page.astro", "Page.svelte", "app.RB", "app.cs", "app.ex", "app.fish", "app.php", "build.gradle.kts",
+            "compose.yml", "composer.json", "index.jsx", "infra.hcl", "lib.rs", "main.dart", "main.tf", "mix.exs",
+            "package.swift", "pom.xml", "pubspec.yaml", "setup.py", "types.pyi"]
+        source_fixtures(files)?
+        source_fixtures(["yarn.lock", "bun.lockb", "pnpm-lock.yaml", "build/app.cs", "README/example.txt"])?
+        assert auto_files([])? == files
+    }
+}

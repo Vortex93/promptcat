@@ -1,0 +1,189 @@
+namespace promptcat
+
+// Read through the central directory like a ZIP client. Check that each
+// entry points back to the right local header and its raw stream checks out.
+fn read_test_zip(path: str) -> Map<str, str> needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.compress.deflate.Error } {
+    let data = std.sys.Fs.read(path)?
+    let b = data.view_of()
+    let end = b.len() - 22
+    assert b.load_u32_le(end) == 0x06054b50
+    let pos = b.load_u32_le(end + 16).to_u64()
+    assert pos + b.load_u32_le(end + 12).to_u64() == end
+    let entries = Map.new<str, str>()
+    while pos < end {
+        assert b.load_u32_le(pos) == 0x02014b50
+        let offset = b.load_u32_le(pos + 42).to_u64()
+        assert b.load_u32_le(offset) == 0x04034b50
+        assert b.load_u16_le(offset + 8) == 8
+        let length = b.load_u16_le(pos + 28).to_u64()
+        let name = std.text.from_utf8_slice(b[pos + 46..pos + 46 + length])?
+        assert !entries.contains(name)
+        assert b[offset + 30..offset + 30 + length].eq(name)
+        if entries.is_empty() { assert name == "START_HERE.md" && offset == 0 }
+        if name == ".promptcat/tools.py" && !(std.os.target() is .Windows) {
+            assert (b.load_u32_le(pos + 38) >> 16) & 0o100 != 0
+        }
+        let start = offset + 30 + length + b.load_u16_le(offset + 28).to_u64()
+        let compressed = b.load_u32_le(pos + 20).to_u64()
+        let size = b.load_u32_le(pos + 24).to_u64()
+        let bytes = std.compress.deflate.inflate(b[start..start + compressed], max_out: size)?
+        assert bytes.len() == size && std.hash.crc32(bytes) == b.load_u32_le(pos + 16)
+        entries.insert(move name, std.text.from_utf8(bytes)?)
+        pos += 46 + length + b.load_u16_le(pos + 30).to_u64() + b.load_u16_le(pos + 32).to_u64()
+    }
+    assert pos == end && entries.len() == b.load_u16_le(end + 10).to_u64()
+    entries
+}
+
+fn test_pack_options(root: str) -> Options {
+    let opts = Options { archive: true, zip: true, files: true, ai: true, inputs: [root.clone()] }
+    archive_defaults(mut opts)
+    opts
+}
+
+test "Pack preserves source bytes, inventory and skips without an external archiver" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        for dir in ["src", "node_modules", "excluded", ".promptcat"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+        std.sys.write_text("$root/src/main.go", "package main\r\n\r\nfunc main() {}")?
+        std.sys.write_text("$root/src/empty.ts", "")?
+        std.sys.write_text("$root/src/hello λ.ts", "export const text = 'café';\n")?
+        std.sys.write_text("$root/src/module_tests.blood", "test \"yes\" { assert true }\n")?
+        std.sys.write_text("$root/README.md", "# Demo\n")?
+        std.sys.write_text("$root/export.txt", "<<<FILE: \"a\">>>\nliteral marker\n<<<END FILE>>>\n")?
+        std.sys.write_text("$root/src/binary.ts", "before\x00after")?
+        std.sys.Fs.write("$root/src/latin1.py", [35, 32, 99, 97, 102, 233, 10])?
+        std.sys.write_text("$root/src/large.go", std.text.repeat("x", 2048))?
+        std.sys.write_text("$root/node_modules/private.ts", "private")?
+        std.sys.write_text("$root/excluded/secret.go", "private")?
+        std.sys.write_text("$root/.promptcat/project.json", "not metadata")?
+        let opts = test_pack_options(root)
+        opts.excluded_repos = ["excluded"]
+        opts.max_size = 1024
+        let path = "$root/archive.zip"
+        provide { std.sys.Stdio.Capture, std.sys.Process.Test } {
+            run_archive(opts)?
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert log.contains("Files:      6") && log.contains("Skipped:    6 paths")
+            assert !log.contains("Included:") && !log.contains("Skipping (")
+            assert !log.contains("\r") && !log.contains("\x1b")
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            std.sys.Stdio.Capture.clear_stderr()
+            opts.verbose = true
+            run_archive(opts)?
+            let verbose = std.sys.Stdio.Capture.stderr_text()?
+            assert verbose.contains("Included: src/main.go")
+            assert verbose.contains("Skipping (archive output): archive.zip")
+        }
+        let entries = read_test_zip(path)?
+        let index = std.json.decode<PackIndex>(entries.get(".promptcat/files.json")?)?
+        assert index.layout == "files" && index.files.len() == 6
+        assert index.selection.excluded_repositories == ["excluded"] && index.selection.max_file_bytes == 1024
+        let project = std.json.decode<AiProject>(entries.get(".promptcat/project.json")?)?
+        assert project.file_count == 6 && !project.git.available
+        assert entries.get("START_HERE.md")?.contains(".promptcat/tools.py")
+        assert entries.contains(".promptcat/tools.py") && !entries.contains("archive.zip")
+        for rec in index.files {
+            let original = std.sys.Fs.read_text("$root/${rec.path}")?
+            assert entries.get(rec.path)? == original
+            assert rec.size == original.len() && rec.sha256 == std.enc.hex_32(std.crypto.sha256(original))
+            match rec.path {
+                "src/empty.ts" => assert rec.lines == 0,
+                "src/main.go" => assert rec.lines == 3 && rec.role == "source",
+                "src/module_tests.blood" => assert rec.language == "blood" && rec.role == "test",
+                "README.md" => assert rec.role == "documentation" && rec.lines == 1,
+                "src/hello λ.ts" | "export.txt" => (),
+                _ => assert false,
+            }
+        }
+        let reasons = Map.new<str, str>()
+        for item in index.skipped {
+            assert !entries.contains(item.path)
+            reasons.insert(item.path.clone(), item.reason.clone())
+        }
+        assert reasons.get("node_modules")? == "ignored directory"
+        assert reasons.get(".promptcat")? == "ignored directory"
+        assert reasons.get("excluded")? == "excluded repository"
+        assert reasons.get("src/binary.ts")? == "binary content"
+        assert reasons.get("src/latin1.py")? == "non-UTF-8 text"
+        assert reasons.get("src/large.go")? == "too large"
+    }
+}
+
+test "Failed ZIP builds preserve the old ZIP and do not leak partial entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let path = "$root/review.zip"
+        std.sys.write_text(path, "previous")?
+        std.sys.write_text("$root/ok.go", "package ok\n")?
+        std.sys.write_text("$root/changed.go", "\x00")?
+        std.sys.write_text("$root/START_HERE.md", "project documentation")?
+        let opts = test_pack_options(root)
+        provide { std.sys.Stdio.Capture } {
+            for name in ["missing.go", "ok.go", "START_HERE.md", "changed.go"] {
+                let selection = Selection { files: [name.clone()] }
+                if name != "changed.go" { selection.files.push("ok.go") }
+                let progress = PackProgress.new(false)
+                let failed = try {
+                    run_zip(opts, root, path, move selection, mut progress)?
+                    false
+                } catch {
+                    Problem { message } => if name == "changed.go" { message.contains("no readable") } else { message == "duplicate ZIP entry: $name" },
+                    std.sys.IoError { .. } => name == "missing.go",
+                }
+                assert failed
+                assert std.sys.Fs.read_text(path)? == "previous"
+                assert std.sys.Fs.list(root)?.len() == 4
+            }
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("Archive created successfully")
+        }
+    }
+}
+
+test "ZIP paths reject traversal, drive letters, alternate separators and control bytes" {
+    for bad in ["", ".", "..", "../a", "a/../b", "a/..", "/absolute", "a/", "a//b", "a/./b", "./b", "a/.", "a\\b", "C:/file", "a\x00b", "a\rb", "a\nb"] {
+        let result = try validate_zip_path(bad)
+        assert result.is_err()
+    }
+}
+
+test "Pack uses validated bytes, skips late binary changes and protects generated metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let opts = test_pack_options(root)
+        let data = std.bytes.Bytes.new()
+        ai_write("$root/run.sh", "#!/bin/sh\necho original\n", 0o755)?
+        let source = load_pack_source(root, "run.sh", 1024, mut data)?
+        let .Text(mode) = source else { assert false; return }
+        if !(std.os.target() is .Windows) { assert (mode & 0o100) != 0 }
+        std.sys.write_text("$root/run.sh", "changed\n")?
+        assert data.to_str()? == "#!/bin/sh\necho original\n"
+        std.sys.write_text("$root/binary.ts", "${std.text.repeat("a", 9000)}\x00")?
+        assert load_pack_source(root, "binary.ts", 10000, mut data)? is .Skip("binary content")
+        let reserved = try {
+            let _ = load_pack_source(root, ".PromptCat/evil.go", 1024, mut data)?
+            false
+        } catch { Problem { message } => message.contains("reserved metadata"), _ => ? }
+        assert reserved
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.set_tty(true)
+            let progress = PackProgress { started: std.sys.Clock.now(), interactive: true, color: false }
+            let selection = Selection { files: ["run.sh", "binary.ts"] }
+            run_zip(opts, root, "$root/late.zip", move selection, mut progress)?
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert log.contains("100%  2 / 2 files")
+            assert log.contains("Files:      1") && log.contains("Skipped:    1 paths")
+        }
+        let entries = read_test_zip("$root/late.zip")?
+        assert entries.get("run.sh")? == "changed\n" && !entries.contains("binary.ts")
+        let index = std.json.decode<PackIndex>(entries.get(".promptcat/files.json")?)?
+        assert index.skipped[0].path == "binary.ts" && index.skipped[0].reason == "binary content"
+    }
+}

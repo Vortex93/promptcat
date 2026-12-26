@@ -1,0 +1,230 @@
+namespace promptcat
+
+fn ai_test_git(root: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let cmd = ai_git_command(root, move args)
+    let output = std.sys.Process.run_status(cmd)?
+    if !(output.status is .Code(0)) { fail Problem { message: "git ${cmd.args[0]}: ${output.stderr}" } }
+    output.stdout.trim()
+}
+
+fn ai_test_commit(root: str, message: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let _ = ai_test_git(root, ["-c", "user.name=Promptcat Test", "-c", "user.email=promptcat-test@example.invalid",
+        "commit", "--no-gpg-sign", "-qm", message.clone()])?
+    ai_test_git(root, ["rev-parse", "HEAD"])?
+}
+
+fn ai_test_repo(root: str, file: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Problem } {
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text("$root/$file", "initial\n")?
+    let _ = ai_test_git(root, ["init", "-q", "-b", "main"])?
+    let _ = ai_test_git(root, ["add", "--", file.clone()])?
+    ai_test_commit(root, "initial")?
+}
+
+fn ai_test_manifest(stage: str) -> AiProject needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<AiProject>(std.sys.Fs.read_text("$stage/.promptcat/project.json")?)?
+}
+
+test "AI lazy pack indexes languages and navigates export.txt on demand" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai-lazy")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let stage = tmp.join("pack")?
+        let files: Vec<str> = ["backend/card.go", "frontend/card.ts", "frontend/controller.ts", "src/card_tests.BLOOD"]
+        let generated = write_ai(tmp.path(), files, stage)?
+        assert generated == [".promptcat/AI_INSTRUCTIONS.md", ".promptcat/tools.py", ".promptcat/project.json"]
+        assert std.sys.Fs.list("$stage/.promptcat")?.len() == 3
+        let project = ai_test_manifest(stage)?
+        assert project.mode == "lazy" && project.schema_version == 6 && project.file_count == 4
+        assert project.languages.get("go")? == 1
+        assert project.languages.get("typescript")? == 2
+        assert project.languages.get("blood")? == 1
+        assert !project.git.available && project.repositories.is_empty()
+        let metadata = std.sys.Fs.read_text("$stage/.promptcat/project.json")?
+        assert metadata.contains("\"schemaVersion\"") && !metadata.contains("\"changes\"")
+        let _ = std.time.parse_rfc3339(project.generated_at)?
+        let tools = std.sys.Fs.read_text("$stage/.promptcat/tools.py")?
+        assert tools.contains("def symbols(") && !tools.contains("symbols.jsonl")
+        std.sys.write_text("$stage/export.txt", r#"<<<FILE: "backend/card.go">>>
+package card
+
+type CardService struct{}
+func (s *CardService) GetCards() []string { return nil }
+<<<END FILE>>>
+
+<<<FILE: "frontend/card.ts">>>
+export class CardStore {
+    getCards() { return []; }
+}
+<<<END FILE>>>
+
+<<<FILE: "frontend/controller.ts">>>
+import { CardStore } from "./card";
+export function loadCards(store: CardStore) { return store.getCards(); }
+<<<END FILE>>>
+
+"#)?
+        let .Some(python) = std.sys.which("python3", .BinaryOnly) else { return }
+        let cmd = std.sys.command(python)
+        cmd.cwd = move stage
+        cmd.args = [".promptcat/tools.py", "callers", "getCards", "--json"]
+        let output = std.sys.Process.run(cmd)?
+        assert output.stdout.contains("\"caller\": \"loadCards\"")
+    }
+}
+
+test "AI metadata only includes selected siblings and their own changes" {
+    provide { std.sys.Host } {
+        if std.sys.which("git", .BinaryOnly).is_none() { return }
+        let tmp = std.r#test.TempDir.with_prefix("ai-siblings")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let _ = ai_test_repo(tmp.join("alpha")?, "alpha.go")?
+        let _ = ai_test_repo(tmp.join("beta")?, "beta.ts")?
+        let _ = ai_test_repo(tmp.join("ignored")?, "private.go")?
+        std.sys.write_text(tmp.join("alpha/alpha.go")?, "modified\n")?
+        std.sys.write_text(tmp.join("beta/beta.ts")?, "modified\n")?
+        std.sys.write_text(tmp.join("readme.md")?, "notes\n")?
+        let stage = tmp.join("stage")?
+        let _ = write_ai(root, ["beta/beta.ts", "readme.md", "alpha/alpha.go"], stage)?
+        let project = ai_test_manifest(stage)?
+        assert !project.git.available && project.changes.is_empty()
+        assert project.repositories.len() == 2
+        assert project.repositories[0].path == "alpha"
+        assert project.repositories[1].path == "beta"
+        assert project.repositories[0].changes[0].path == "alpha/alpha.go"
+        assert project.repositories[1].changes[0].path == "beta/beta.ts"
+        for repo in project.repositories {
+            assert repo.git.available && repo.git.dirty
+            assert repo.changes.len() == 1 && repo.changes[0].archived
+            assert !repo.changes[0].staged && repo.changes[0].worktree
+        }
+    }
+}
+
+test "AI nested linked worktrees use the innermost repository for status and patches" {
+    provide { std.sys.Host } {
+        if std.sys.which("git", .BinaryOnly).is_none() { return }
+        let tmp = std.r#test.TempDir.with_prefix("ai-worktree")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("repo")?
+        let base = ai_test_repo(root, "main.go")?
+        let linked = tmp.join("repo/nested/linked")?
+        let _ = ai_test_git(root, ["worktree", "add", "-b", "linked-branch", linked.clone()])?
+        let _ = ai_test_git(linked, ["branch", "--set-upstream-to=main"])?
+        assert ai_base(linked) == base
+        std.sys.write_text("$linked/main.go", "nested feature\n")?
+        let _ = ai_test_git(linked, ["add", "main.go"])?
+        let commit = ai_test_commit(linked, "nested feature")?
+        std.sys.write_text("$linked/main.go", "linked change\n")?
+        let stage = tmp.join("stage")?
+        let paths = write_ai(root, ["main.go", "nested/linked/main.go"], stage)?
+        let project = ai_test_manifest(stage)?
+        assert project.git.available && !project.git.dirty && project.changes.is_empty()
+        assert project.repositories.len() == 2
+        assert project.repositories[0].path == "." && project.repositories[0].git.commit == base
+        let nested = project.repositories[1]
+        assert nested.path == "nested/linked" && nested.git.branch == "linked-branch" && nested.git.upstream == "main"
+        assert nested.changes.len() == 1 && nested.changes[0].path == "nested/linked/main.go"
+        assert project.patches.len() == 2
+        assert paths.contains(".promptcat/patches/repo/nested/linked/$commit.patch")
+        assert paths.contains(".promptcat/patches/repo/nested/linked/worktree.patch")
+    }
+}
+
+test "AI filters commit and worktree patches while ignoring diff.external" {
+    provide { std.sys.Host } {
+        if std.sys.which("git", .BinaryOnly).is_none() { return }
+        let tmp = std.r#test.TempDir.with_prefix("ai-patch")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("repo")?
+        let _ = ai_test_repo(root, "included.go")?
+        std.sys.write_text("$root/excluded.json", "baseline\n")?
+        let _ = ai_test_git(root, ["add", "excluded.json"])?
+        let base = ai_test_commit(root, "add excluded data")?
+        let _ = ai_test_git(root, ["update-ref", "refs/remotes/origin/base", move base])?
+        let _ = ai_test_git(root, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/base"])?
+        std.sys.write_text("$root/included.go", "first\n")?
+        let _ = ai_test_git(root, ["add", "included.go"])?
+        let first = ai_test_commit(root, "first worktree commit")?
+        std.sys.write_text("$root/included.go", "second\n")?
+        std.sys.write_text("$root/excluded.json", "must-not-be-in-patch\n")?
+        let _ = ai_test_git(root, ["add", "included.go", "excluded.json"])?
+        let second = ai_test_commit(root, "second worktree commit")?
+        std.sys.write_text("$root/excluded.json", "unrelated\n")?
+        let _ = ai_test_git(root, ["add", "excluded.json"])?
+        let _ = ai_test_commit(root, "unrelated commit")?
+        std.sys.write_text("$root/included.go", "staged\n")?
+        let _ = ai_test_git(root, ["add", "included.go"])?
+        std.sys.write_text("$root/included.go", "unstaged\n")?
+        std.sys.write_text("$root/excluded.json", "must-not-be-in-patch\n")?
+        let _ = ai_test_git(root, ["config", "diff.external", "promptcat-test-missing-diff"])?
+        let stage = tmp.join("pack")?
+        let paths = write_ai(root, ["included.go"], stage)?
+        let project = ai_test_manifest(stage)?
+        assert project.git.base_branch == "base" && project.git.dirty
+        assert project.changes.len() == 1 && project.changes[0].path == "included.go"
+        assert project.changes[0].staged && project.changes[0].worktree
+        assert project.patches.len() == 3 && paths.len() == 6
+        assert paths.contains(".promptcat/patches/root/$first.patch")
+        assert paths.contains(".promptcat/patches/root/$second.patch")
+        assert paths.contains(".promptcat/patches/root/worktree.patch")
+        for patch in project.patches {
+            assert paths.contains(patch.path) && patch.repository == "."
+            let data = std.sys.Fs.read_text(std.path.join(stage, patch.path))?
+            assert data.contains("included.go")
+            assert !data.contains("excluded.json") && !data.contains("must-not-be-in-patch")
+            if patch.kind == "worktree" {
+                assert data.contains("+unstaged") && data.contains("-second")
+            } else {
+                assert patch.kind == "commit" && data.starts_with("From ${patch.commit} ")
+            }
+        }
+    }
+}
+
+test "AI maps a selected subdirectory, literal pathspecs and rename status to archive paths" {
+    provide { std.sys.Host } {
+        if std.sys.which("git", .BinaryOnly).is_none() { return }
+        let tmp = std.r#test.TempDir.with_prefix("ai-subdir")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("repo")?
+        let _ = ai_test_repo(root, "old name.go")?
+        let source = tmp.join("repo/src")?
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.write_text("$source/file1.go", "secret\n")?
+        let _ = ai_test_git(root, ["add", "src/file1.go"])?
+        let _ = ai_test_commit(root, "unselected file")?
+        let _ = ai_test_git(root, ["mv", "old name.go", "src/file[1].go"])?
+        std.sys.write_text("$source/file1.go", "unselected\n")?
+        std.sys.write_text("$source/untracked.go", "new\n")?
+        let stage = tmp.join("stage")?
+        let _ = write_ai(source, ["file[1].go", "untracked.go"], stage)?
+        let project = ai_test_manifest(stage)?
+        assert project.repositories.len() == 1 && project.repositories[0].path == "."
+        assert project.changes.len() == 2
+        assert project.changes[0].path == "file[1].go" && project.changes[0].status == "R "
+        assert project.changes[0].staged && !project.changes[0].worktree
+        assert project.changes[1].path == "untracked.go" && project.changes[1].status == "??"
+        assert !project.changes[1].staged && project.changes[1].worktree
+        let patch = std.sys.Fs.read_text("$stage/.promptcat/patches/root/worktree.patch")?
+        assert patch.contains("src/file[1].go") && !patch.contains("src/file1.go")
+    }
+}
+
+test "AI unborn HEAD records changes without a worktree patch" {
+    provide { std.sys.Host } {
+        if std.sys.which("git", .BinaryOnly).is_none() { return }
+        let tmp = std.r#test.TempDir.with_prefix("ai-unborn")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let _ = ai_test_git(tmp.path(), ["init", "-q"])?
+        std.sys.write_text(tmp.join("first.go")?, "initial\n")?
+        let _ = ai_test_git(tmp.path(), ["add", "first.go"])?
+        let stage = tmp.join("stage")?
+        let generated = write_ai(tmp.path(), ["first.go"], stage)?
+        let project = ai_test_manifest(stage)?
+        assert project.git.available && project.git.dirty && project.git.commit.is_empty()
+        assert project.changes[0].status == "A " && project.patches.is_empty()
+        assert generated.len() == 3
+    }
+}

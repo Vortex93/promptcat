@@ -1,0 +1,190 @@
+namespace promptcat
+
+struct Problem { message: str }
+struct Options {
+    help: bool = false
+    version: bool = false
+    auto: bool = false
+    archive: bool = false
+    files: bool = false
+    ai: bool = false
+    zip: bool = false
+    explain: bool = false
+    verbose: bool = false
+    clipboard: bool = false
+    archive_clipboard: bool = false
+    autocomplete: bool = false
+    install: bool = false
+    shell: str = ""
+    upgrade: bool = false
+    full_path: bool = false
+    max_size: u64 = 0
+    include: Vec<str> = []
+    exclude: Vec<str> = []
+    ignored: Vec<str> = []
+    patterns: Vec<str> = []
+    excluded_repos: Vec<str> = []
+    output: str = ""
+    inputs: Vec<str> = []
+    exclusions: Vec<str> = []
+}
+
+@derive(std.Json)
+struct Skipped { path: str, reason: str }
+struct Selection { files: Vec<str> = [], skipped: Vec<Skipped> = [] }
+
+fn archive_defaults(mut opts: Options) {
+    if opts.max_size == 0 { opts.max_size = 1048576 }
+    if opts.patterns.is_empty() { opts.patterns.push("**") }
+    for name in [
+        ".git", ".svn", ".hg", ".promptcat", "node_modules", "vendor", ".venv", "venv", "env", "__pycache__",
+        "dist", "build", "out", "target", "coverage", ".storybook", "storybook-static", ".next", ".nuxt",
+        ".svelte-kit", ".astro", ".cache", ".turbo", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+        ".nox", ".pixi", ".gradle", ".idea", "tmp", "temp", "logs",
+    ] {
+        if !opts.ignored.contains(name) { opts.ignored.push(name.clone()) }
+    }
+    if opts.ai && !opts.ignored.contains(".agentpack") { opts.ignored.push(".agentpack") }
+}
+
+fn parse_size(input: str) -> u64 fails { Problem } {
+    let value = input.trim()
+    let i = 0u64
+    while i < value.len() && value.byte(i) >= 48 && value.byte(i) <= 57 { i = i + 1 }
+    let n = std.num.parse_u64(value[0..i]) ?? 0
+    let unit = std.text.ascii_upper_str(value[i..].clone())
+    let scale: u64 = match unit {
+        "" | "B" => 1, "KB" => 1000, "MB" => 1000000, "GB" => 1000000000, "TB" => 1000000000000,
+        "KIB" => 1024, "MIB" => 1048576, "GIB" => 1073741824, "TIB" => 1099511627776,
+        _ => 0,
+    }
+    if n == 0 || scale == 0 || n > 9223372036854775807u64 / scale {
+        fail Problem { message: "invalid --max-size value ${std.json.encode(value)}" }
+    }
+    n * scale
+}
+
+fn split_list(value: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in value.split(",") {
+        let s = item.trim()
+        if !s.is_empty() { result.push(move s) }
+    }
+    result
+}
+
+fn extensions(value: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in split_list(std.text.lower(value)) {
+        result.push(if item.starts_with(".") { item.clone() } else { ".$item" })
+    }
+    result
+}
+
+fn parse_args(args: Vec<str>) -> Options fails { Problem } {
+    let opts = Options {}
+    let includes: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i = i + 1
+        match arg {
+            "--" => {
+                for j in i..args.len() { opts.inputs.push(args[j].clone()) }
+                break
+            },
+            "--help" | "-h" | "help" => { opts.help = true; return opts },
+            "--version" | "-v" => { opts.version = true; return opts },
+            "auto" => opts.auto = true,
+            "archive" => opts.archive = true,
+            "pack" => { opts.archive = true; opts.zip = true },
+            "clipboard" => opts.clipboard = true,
+            "--upgrade" | "update" => opts.upgrade = true,
+            "autocomplete" => {
+                opts.autocomplete = true
+                if i < args.len() && args[i] == "install" { opts.install = true; i = i + 1 }
+                if i < args.len() && !args[i].starts_with("-") { opts.shell = args[i].clone(); i = i + 1 }
+            },
+            "--files" => opts.files = true,
+            "--clipboard" => opts.archive_clipboard = true,
+            "--ai" => opts.ai = true,
+            "--chatgpt" => opts.zip = true,
+            "--explain" => opts.explain = true,
+            "--verbose" => opts.verbose = true,
+            "--fullpath" | "fullpath" => opts.full_path = true,
+            _ => {
+                if arg.starts_with("!") {
+                    let pattern = arg[1..arg.len()].clone()
+                    if pattern.is_empty() || !valid_glob(pattern) {
+                        fail Problem { message: "invalid exclusion pattern ${std.json.encode(pattern)}" }
+                    }
+                    opts.exclusions.push(move pattern)
+                    continue
+                }
+                let eq = arg.find("=") ?? arg.len()
+                let key = arg[0..eq]
+                let legacy = eq < arg.len() && (key == "include" || key == "exclude" || key == "ignore-dir" || key == "fullpath")
+                if !legacy && !arg.starts_with("-") { opts.inputs.push(arg.clone()); continue }
+                let flag = if legacy { "--$key" } else { key.clone() }
+                match flag {
+                    "--include" | "--exclude" | "--max-size" | "--pattern" | "--output" | "--ignore-dir" | "--exclude-repo" | "--fullpath" => (),
+                    _ => fail Problem { message: "unknown option ${std.json.encode(arg)}" },
+                }
+                let value = if eq < arg.len() { arg[eq + 1..arg.len()].clone() }
+                    else if i < args.len() && !args[i].starts_with("-") { i = i + 1; args[i - 1].clone() }
+                    else { "" }
+                if value.is_empty() { fail Problem { message: "missing value for $flag" } }
+                match flag {
+                    "--include" => includes.push(move value),
+                    "--exclude" => opts.exclude = extensions(value),
+                    "--max-size" => opts.max_size = parse_size(value)?,
+                    "--pattern" => opts.patterns = split_list(value),
+                    "--output" => opts.output = move value,
+                    "--ignore-dir" => opts.ignored = split_list(std.text.lower(value)),
+                    "--exclude-repo" => {
+                        let clean = std.path.normalize(value.replace("\\", "/"))
+                        if value.trim().is_empty() || clean == ".." || clean.starts_with("../") || std.path.has_win_prefix(clean) || std.path.is_abs(clean) {
+                            fail Problem { message: "--exclude-repo path must be relative to the archive folder: $value" }
+                        }
+                        opts.excluded_repos.push(move clean)
+                    },
+                    _ => {
+                        opts.full_path = match value {
+                            "true" | "True" | "TRUE" | "t" | "T" | "1" => true,
+                            "false" | "False" | "FALSE" | "f" | "F" | "0" => false,
+                            _ => fail Problem { message: "invalid value for --fullpath" },
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if opts.archive {
+        if opts.auto || opts.upgrade || opts.autocomplete || opts.clipboard || opts.full_path || !opts.exclude.is_empty() || !opts.exclusions.is_empty() {
+            fail Problem { message: "archive cannot be combined with other commands, fullpath, or exclude options" }
+        }
+        if opts.inputs.len() > 1 { fail Problem { message: "archive accepts at most one folder" } }
+        if opts.zip { opts.ai = true; opts.files = true }
+        if opts.files && opts.archive_clipboard && !opts.zip { fail Problem { message: "archive --clipboard cannot be combined with --files" } }
+        if opts.output.is_empty() { opts.output = if opts.zip { "archive.zip" } else { "archive.tar.zst" } }
+        archive_defaults(mut opts)
+        for list in includes { opts.patterns.append_move(split_list(list)) }
+        for pattern in opts.patterns {
+            if !valid_glob(pattern) { fail Problem { message: "invalid archive pattern $pattern" } }
+        }
+        return opts
+    }
+    if opts.zip || opts.ai || opts.explain || opts.verbose || opts.files || opts.archive_clipboard || !opts.excluded_repos.is_empty() || !opts.output.is_empty() || !opts.patterns.is_empty() {
+        fail Problem { message: "archive options require the archive command" }
+    }
+    if !includes.is_empty() { opts.include = extensions(includes[includes.len() - 1]) }
+    if opts.autocomplete || opts.upgrade {
+        if (opts.autocomplete && opts.upgrade) || opts.auto || opts.clipboard || opts.full_path || opts.max_size > 0 || !includes.is_empty() || !opts.exclude.is_empty() || !opts.ignored.is_empty() || !opts.inputs.is_empty() || !opts.exclusions.is_empty() {
+            let cmd = if opts.autocomplete { "autocomplete" } else { "update" }
+            fail Problem { message: "$cmd cannot be combined with other options or inputs" }
+        }
+    }
+    if opts.auto && !opts.inputs.is_empty() { fail Problem { message: "auto cannot be combined with explicit files or glob patterns" } }
+    if !opts.auto && !opts.clipboard && opts.inputs.is_empty() && !opts.exclusions.is_empty() { fail Problem { message: "at least one file path or glob pattern is required" } }
+    opts
+}

@@ -1,0 +1,49 @@
+namespace promptcat
+
+test "escape structural lines across every split including CR boundaries" {
+    let input = "<<<FILE: fake>>>\r<<<END FILE>>>\nkeep <<<FILE: x\r<<<FILEx\n<<<END"
+    let bytes: [u8] = input
+    for split in 0..=input.len() {
+        let state = Content {}
+        let out = std.bytes.Bytes.new()
+        let used = escape_chunk(mut state, bytes[0..split], false, mut out)
+        out.resize(out.len() + state.pending_lf, 10)
+        state.pending_lf = 0
+        let _ = escape_chunk(mut state, bytes[used..bytes.len()], true, mut out)
+        assert out.to_str()? == "\\<<<FILE: fake>>>\r\\<<<END FILE>>>\nkeep <<<FILE: x\r<<<FILEx\n<<<END"
+    }
+}
+
+test "text sampling rejects NUL and two percent control bytes" {
+    assert probably_text("") && probably_text("\tline\r\n")
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1)
+    b.resize(50, 65)
+    assert !probably_text(b)
+    b.push_byte(65)
+    assert probably_text(b)
+    b.push_byte(0)
+    assert !probably_text(b)
+}
+
+test "streaming preserves order, excludes oversized sources and quotes paths" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.md", "12345")?
+        std.sys.write_text("b.md", "123456")?
+        std.sys.write_text("q\".txt", "hi\n\n")?
+        std.sys.write_text("empty", "")?
+        let opts = Options { max_size: 5 }
+        let count = format_files("", ["q\".txt", "b.md", "empty", "a.md"], opts, { b => std.sys.Stdio.write_out(b)? })?
+        assert count == 3
+        assert std.sys.Stdio.Capture.stdout_text()? == "<<<FILE: \"q\\\".txt\">>>\nhi\n<<<END FILE>>>\n\n<<<FILE: \"empty\">>>\n\n<<<END FILE>>>\n\n<<<FILE: \"a.md\">>>\n12345\n<<<END FILE>>>\n\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Skipping (too large): b.md\n"
+    }
+}
+
+test "output failures propagate without being misreported as input skips" {
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+        std.sys.write_text("input.txt", "sample")?
+        let result = try format_files("", ["input.txt"], Options {}, { b => std.sys.Stdio.write_out(b)? })
+        assert result is .Err(e) && e.kind is .BrokenPipe
+    }
+}

@@ -1,0 +1,45 @@
+namespace promptcat
+
+test "include before pack adds patterns after the replacement list" {
+    let opts = parse_args(["--include=**.txt", "pack", "--pattern", "**.go, **.rs", "--include=**.md", "--clipboard", "."])?
+    assert opts.zip && opts.ai && opts.files && opts.archive_clipboard
+    assert opts.patterns == ["**.go", "**.rs", "**.txt", "**.md"]
+    assert opts.ignored.contains(".agentpack") && opts.ignored.contains("node_modules")
+    assert !opts.ignored.contains(".vscode")
+    assert opts.max_size == 1048576 && opts.output == "archive.zip"
+    let plain = parse_args(["archive", "--include=**.yaml", "--exclude-repo", "a/b", "--exclude-repo=ab"])?
+    assert plain.patterns == ["**", "**.yaml"]
+    assert plain.excluded_repos == ["a/b", "ab"]
+    assert plain.output == "archive.tar.zst" && !plain.files && !plain.ai
+}
+
+test "literal inputs and case insensitive extension filters" {
+    let opts = parse_args(["--include=Go,.MD", "--exclude", "js", "ignore-dir=CACHE", "!**/test/**", "--fullpath=true", "--", "pack", "--literal", "!ok"])?
+    assert !opts.archive && opts.full_path
+    assert opts.inputs == ["pack", "--literal", "!ok"]
+    assert opts.include == [".go", ".md"] && opts.exclude == [".js"]
+    assert opts.ignored == ["cache"] && opts.exclusions == ["**/test/**"]
+}
+
+test "sizes reject overflow, unknown units and fractional values" {
+    assert parse_size("1MB")? == 1000000
+    assert parse_size("1mib")? == 1048576
+    assert parse_size("9223372036854775807")? == 9223372036854775807
+    for bad in ["", "-1", "0", "1.5MB", "1XB", "9223372036854775808", "999999999999999999999TB", "8388608TiB"] {
+        assert (try parse_size(bad)).is_err()
+    }
+}
+
+test "reject invalid options and incompatible modes before doing I/O" {
+    assert parse_args(["update"])?.upgrade
+    assert parse_args(["--upgrade"])?.upgrade
+    let invalid: Vec<Vec<str>> = [
+        ["--bogus"], ["-x"], ["--ignore-dir"], ["--include", "--fullpath"], ["--exclude"], ["--max-size"],
+        ["!"], ["!**.md"], ["a", "!["], ["update", "README.md"], ["--upgrade", "--max-size=1MB"],
+        ["pack", "one", "two"], ["archive", "--files", "--clipboard"], ["archive", "--exclude-repo=../bad"],
+        ["archive", "--exclude-repo=/bad"], ["archive", "--exclude-repo="], ["archive", "--pattern=[abc"],
+        ["auto", "file"], ["auto", "pack"], ["pack", "update"], ["--chatgpt"], ["--ai"], ["--explain"],
+        ["autocomplete", "bash", "--chatgpt"], ["--exclude-repo=path"],
+    ]
+    for args in invalid { assert (try parse_args(args)).is_err() }
+}

@@ -1,0 +1,23 @@
+name: Set up Blood
+description: Install the compiler pinned by package.blood
+runs:
+  using: composite
+  steps:
+    - name: Install Blood on Linux and macOS
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -eu
+        version=$(awk -F '"' '/toolchain:/ {print $2}' package.blood)
+        curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${version}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+        sh "$RUNNER_TEMP/install-blood.sh" --version "$version"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+    - name: Install Blood on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $version = (Select-String -Path package.blood -Pattern 'toolchain: "(.*)"').Matches[0].Groups[1].Value
+        $installer = "$env:RUNNER_TEMP/install-blood.ps1"
+        Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile $installer
+        & $installer -Version $version
+        "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH

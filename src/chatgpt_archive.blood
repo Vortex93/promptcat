@@ -1,0 +1,150 @@
+namespace promptcat
+
+const GUIDE_PATH: str = "START_HERE.md"
+const INDEX_PATH: str = ".promptcat/files.json"
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PackSelection {
+    patterns: Vec<str>
+    ignored_directories: Vec<str>
+    @std.Json(omit_empty) excluded_repositories: Vec<str>
+    max_file_bytes: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PackIndex {
+    schema_version: u64 = 1
+    layout: str = "files"
+    files: Vec<AiFileRecord>
+    @std.Json(omit_empty) skipped: Vec<Skipped>
+    selection: PackSelection
+}
+
+fn pack_role(relative: str, language: str) -> str {
+    let lower = std.text.lower(relative)
+    let name = std.path.file_name_view(lower) ?? lower
+    let padded = "/$lower/"
+    if padded.contains("/tests/") || padded.contains("/test/") || padded.contains("/__tests__/") ||
+        name.ends_with("_test.go") || name.ends_with("_tests.blood") || name.starts_with("test_") ||
+        name.ends_with("_test.py") || name.contains(".test.") || name.contains(".spec.") {
+        return "test"
+    }
+    if name.ends_with(".md") || name.starts_with("readme") { return "documentation" }
+    if language_has_symbol_index(language) { "source" } else { "config" }
+}
+
+fn pack_record(relative: str, data: [u8]) -> AiFileRecord {
+    let lines = std.bytes.count_byte(data, 10)
+    if !data.is_empty() && data[data.len() - 1] != 10 { lines += 1 }
+    let language = language_for_path(relative)
+    let role = pack_role(relative, language)
+    AiFileRecord {
+        path: relative.clone(), language, role,
+        sha256: std.enc.hex_32(std.crypto.sha256(data)), size: data.len(), lines,
+    }
+}
+
+enum PackSource { Text(u16), Skip(str) }
+
+// Validate and compress the same bytes, even if a source changes afterwards.
+// Use the opened file's size plus a single extra byte to detect growth.
+fn load_pack_source(root: str, relative: str, max_size: u64, mut data: std.bytes.Bytes) -> PackSource
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    validate_zip_path(relative)?
+    let slash = relative.find("/") ?? relative.len()
+    if std.text.eq_ignore_ascii_case(relative[0..slash], AI_PACK_DIRECTORY) {
+        fail Problem { message: "source path uses reserved metadata directory: $relative" }
+    }
+    let fd = std.sys.Fs.open(std.path.join(root, relative), .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) { return .Skip("non-regular file") }
+    if max_size != 0 && info.len > max_size { return .Skip("too large") }
+    if binary_extension(ext(relative)) { return .Skip("binary extension") }
+    data.clear()
+    if std.sys.Fs.read_at(fd, 0, info.len + 1, mut data)? != info.len {
+        fail Problem { message: "archive source changed size while reading: $relative; retry the export" }
+    }
+    if !probably_text(data) || std.bytes.find_byte_opt(data, 0).is_some() { return .Skip("binary content") }
+    if !std.bytes.is_valid_utf8(data) { return .Skip("non-UTF-8 text") }
+    .Text(info.mode & 0o777)
+}
+
+fn ZipWriter.write_generated(mut z: ZipWriter, output: std.sys.AtomicFile, stage: str, relative: str, mut data: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    validate_zip_path(relative)?
+    let path = std.path.join(stage, relative)
+    if has_symlink(path)? { fail Problem { message: "ZIP source is a symlink: $relative" } }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) { fail Problem { message: "ZIP source is not a regular file: $relative" } }
+    data.clear()
+    loop { if std.sys.Fs.read_some(fd, mut data)? == 0 { break } }
+    z.write(output, relative, data.view_of(), info.mode)?
+}
+
+fn build_zip(opts: Options, root: str, output: std.sys.AtomicFile, move selection: Selection, mut progress: PackProgress) -> (u64, u64)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+    fails { Problem, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("promptcat-chatgpt")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let stage = temp.path()
+    let ignored = opts.ignored.clone()
+    ignored.sort()
+    let index = PackIndex {
+        files: Vec.with_capacity<AiFileRecord>(selection.files.len()),
+        skipped: move selection.skipped,
+        selection: PackSelection {
+            patterns: opts.patterns.clone(), ignored_directories: move ignored,
+            excluded_repositories: opts.excluded_repos.clone(), max_file_bytes: opts.max_size,
+        },
+    }
+    let zip = ZipWriter {}
+    let data = std.bytes.Bytes.new()
+    let included = Vec.with_capacity<str>(selection.files.len())
+    progress.start(selection.files.len())
+    zip.write(output, GUIDE_PATH, CHATGPT_GUIDE, 0o644)?
+    for relative in move selection.files {
+        match load_pack_source(root, relative, opts.max_size, mut data)? {
+            .Skip(reason) => {
+                if opts.explain || opts.verbose { std.sys.Stdio.eprintln("Skipping ($reason): $relative") }
+                index.skipped.push(Skipped { path: move relative, reason })
+            },
+            .Text(mode) => {
+                zip.write(output, relative, data.view_of(), mode)?
+                index.files.push(pack_record(relative, data.view_of()))
+                if opts.verbose { std.sys.Stdio.eprintln("Included: $relative") }
+                included.push(move relative)
+            },
+        }
+        progress.update()
+    }
+    if included.is_empty() { fail Problem { message: "archive found no readable UTF-8 text files" } }
+
+    progress.set_operation("Writing navigation")
+    let generated = write_ai(root, included, stage)?
+    write_json(std.path.join(stage, INDEX_PATH), index)?
+    zip.write_generated(output, stage, INDEX_PATH, mut data)?
+    for relative in generated { zip.write_generated(output, stage, relative, mut data)? }
+    progress.set_operation("Finalizing archive")
+    zip.finish(output)?
+    (index.files.len(), index.skipped.len())
+}
+
+fn run_zip(opts: Options, root: str, path: str, move selection: Selection, mut progress: PackProgress)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+    fails { Problem, std.sys.IoError } {
+    defer progress.clear()
+    let output = std.sys.AtomicFile.create(path, 0o600)?
+    let (files, skipped) = try {
+        build_zip(opts, root, output, move selection, mut progress)?
+    } catch {
+        e => { std.sys.AtomicFile.abort(move output); fail e },
+    }
+    std.sys.AtomicFile.commit(move output)?
+    progress.summary(files, skipped, std.sys.Fs.stat(path)?.len, path)
+    if opts.archive_clipboard { archive_clipboard(path)? }
+}

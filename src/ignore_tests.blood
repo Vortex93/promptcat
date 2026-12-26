@@ -1,0 +1,133 @@
+namespace promptcat
+
+priv fn filter_git_available() -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["--version"]
+    try { std.sys.Process.run_status(cmd)?.status is .Code { code: 0 } } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        _ => ?,
+    }
+}
+
+priv fn filter_git(root: str, move args: Vec<str>) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = move args
+    cmd.cwd = root.clone()
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) { fail Problem { message: out.stderr } }
+}
+
+priv fn ignore_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    filter_fixture(root, [
+        (".gitignore", "*.tmp\n!keep.tmp\nblocked/\n!blocked/keep.txt\nopen/*\n!open/keep\n/root.txt\n**/glob.txt\n\\#literal\n\\!literal\nspace\\ \nname?.txt\npart[ab].txt\ncache/**/test[[:digit:]].dat\n"),
+        ("main.go", "main"), ("drop.tmp", "ignored"), ("keep.tmp", "kept"), ("blocked/keep.txt", "blocked"),
+        ("open/keep", "kept"), ("open/drop", "ignored"), ("root.txt", "ignored"), ("nested/root.txt", "kept"),
+        ("nested/glob.txt", "ignored"), ("#literal", "ignored"), ("!literal", "ignored"), ("space ", "ignored"),
+        ("name1.txt", "ignored"), ("parta.txt", "ignored"), ("partc.txt", "kept"), ("nested/keep.tmp", "kept"),
+        ("nested/.gitignore", "!keep.tmp\nnested-only\n"), ("nested/nested-only", "ignored"), ("nested/other.tmp", "ignored"),
+        ("cache/test4.dat", "ignored"), ("cache/sub/dir/test2.dat", "ignored"), ("cache/testA.dat", "kept"),
+    ])?
+}
+
+test "standalone ignore rules work without Git and cannot re-enter blocked parents" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        ignore_fixture(root)?
+        let result = select_archive(root, "", Options { explain: true, patterns: ["**"] })?
+        for path in ["main.go", "keep.tmp", "nested/keep.tmp", "nested/root.txt", "partc.txt", "open/keep", "cache/testA.dat"] {
+            assert result.files.contains(path)
+        }
+        for path in ["drop.tmp", "blocked/keep.txt", "open/drop", "root.txt", "nested/glob.txt", "#literal", "!literal", "space ",
+                     "name1.txt", "parta.txt", "nested/nested-only", "nested/other.tmp", "cache/test4.dat", "cache/sub/dir/test2.dat"] {
+            assert skipped_for(result, path, "gitignore")
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Skipping (gitignore): nested/nested-only\n")
+        std.sys.Fs.make_dir_all(temp.join(".git")?)?
+        let unavailable = try {
+            let _ = select_archive(root, "", Options { patterns: ["**"] })?
+            false
+        } catch {
+            Problem { message } => message.contains("Git is required"),
+            _ => ?,
+        }
+        assert unavailable
+    }
+}
+
+test "standalone root and nested ignore rules agree with Git" {
+    provide { std.sys.Host } {
+        if !filter_git_available()? { return }
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        ignore_fixture(root)?
+        let opts = Options { patterns: ["**"] }
+        let outside = select_archive(root, "", opts)?
+        filter_git(root, ["init", "-q"])?
+        let inside = select_archive(root, "", opts)?
+        assert inside.files == outside.files
+        for skip in outside.skipped { assert skipped_for(inside, skip.path, skip.reason) }
+    }
+}
+
+test "Git ignore precedes patterns and respects tracked files when selecting a subdirectory" {
+    provide { std.sys.Host } {
+        if !filter_git_available()? { return }
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        filter_fixture(root, [
+            (".gitignore", "ignored.*\n!ignored.keep\ntracked.go\n"), ("sub/ignored.txt", "ignored"),
+            ("sub/ignored.keep", "permitted"), ("sub/tracked.go", "tracked"), ("sub/main.go", "main"),
+            ("sub/nested/.gitignore", "*.tmp\n!keep.tmp\n"), ("sub/nested/drop.tmp", "ignored"),
+            ("sub/nested/keep.tmp", "kept"), ("sub/unknown.newext", "useful source"), ("sub/no_extension", "useful text"),
+        ])?
+        filter_git(root, ["init", "-q"])?
+        filter_git(root, ["add", "-f", "sub/tracked.go"])?
+        let sub = temp.join("sub")?
+        let all = select_archive(sub, "", Options { patterns: ["**"] })?
+        for path in ["tracked.go", "unknown.newext", "no_extension", "nested/keep.tmp", "ignored.keep"] {
+            assert all.files.contains(path)
+        }
+        assert skipped_for(all, "nested/drop.tmp", "gitignore")
+        let sources = select_archive(sub, "", Options { patterns: ["**.go"] })?
+        assert sources.files == ["main.go", "tracked.go"]
+        assert skipped_for(sources, "ignored.txt", "gitignore")
+        assert skipped_for(sources, "ignored.keep", "pattern mismatch")
+    }
+}
+
+test "nested repositories override standalone and parent Git rules, and malformed repositories fail closed" {
+    provide { std.sys.Host } {
+        if !filter_git_available()? { return }
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close()?
+        let root = temp.path()
+        filter_fixture(root, [
+            (".gitignore", "*.tmp\nnested/\n"), ("drop.tmp", "ignored"), ("main.go", "main"),
+            ("nested/.gitignore", "*.ignore\n"), ("nested/keep.tmp", "kept"), ("nested/inside.go", "main"),
+            ("nested/drop.ignore", "ignored"),
+        ])?
+        filter_git(temp.join("nested")?, ["init", "-q"])?
+        let opts = Options { patterns: ["**"] }
+        for parent_git in [false, true] {
+            if parent_git { filter_git(root, ["init", "-q"])? }
+            let result = select_archive(root, "", opts)?
+            assert result.files.contains("nested/keep.tmp")
+            assert result.files.contains("nested/inside.go")
+            assert skipped_for(result, "drop.tmp", "gitignore")
+            assert skipped_for(result, "nested/drop.ignore", "gitignore")
+        }
+        filter_fixture(root, [("broken/.git", "invalid repository"), ("broken/file", "must not leak")])?
+        let refused = try {
+            let _ = select_archive(root, "", opts)?
+            false
+        } catch {
+            Problem { message } => message.contains("apply Git ignore rules"),
+            _ => ?,
+        }
+        assert refused
+    }
+}

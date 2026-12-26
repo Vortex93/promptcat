@@ -16,6 +16,7 @@ if (remoteTag.exitCode === 0) {
   throw new Error(`Tag ${tag} already exists on origin`)
 }
 
-await $`go test ./...`
+await $`blood test`
+await $`python3 -m unittest discover -s tests -p '*_test.py'`
 await $`git tag ${tag}`
 await $`git push origin ${tag}`
