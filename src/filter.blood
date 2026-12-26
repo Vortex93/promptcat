@@ -70,6 +70,14 @@ priv fn archive_walk(dir: str, relative: str, output: str, opts: Options, parent
 fn select_archive(root: str, output: str, opts: Options) -> Selection
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     if has_symlink(root)? { fail Problem { message: "archive root must not be a symlink: $root" } }
+    if std.os.target() is .Windows && (root.contains("\\") || output.contains("\\")) {
+        return select_slash_paths(root.replace("\\", "/"), output.replace("\\", "/"), opts)?
+    }
+    select_slash_paths(root, output, opts)?
+}
+
+priv fn select_slash_paths(root: str, output: str, opts: Options) -> Selection
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let walk = ArchiveWalk {}
     for path in opts.excluded_repos { walk.excluded.push(std.path.normalize(path)) }
     let owner = enclosing_repository(root, mut walk.batches)?

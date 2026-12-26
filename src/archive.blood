@@ -118,16 +118,15 @@ fn stage_archive_file(root: str, stage: str, relative: str) needs { std.sys.Fs }
     if link.is_err() { let _ = std.sys.Fs.copy_file(source, target)? }
 }
 
-// Have tar run its zstd filter and stream directly into a sibling temporary
-// file. Paths go only to the NUL-delimited list, never to a shell or argv.
+// Give tar the temporary filename: bsdtar pads stdout to a full tape block,
+// leaving invalid trailing bytes after the zstd frame. Inputs are NUL-delimited.
 fn write_tar_zst(output: str, root: str, files: Vec<str>)
     needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     let archive = std.sys.AtomicFile.create(output, 0o600)?
     try {
         let cmd = std.sys.command("tar")
-        cmd.args = ["--zstd", "-cf", "-", "--null", "--files-from=-"]
+        cmd.args = ["--zstd", "-cf", archive.temp_path().to_str_lossy(), "--null", "--files-from=-"]
         cmd.cwd = root.clone()
-        cmd.stdout = .File { path: archive.temp_path().to_str_lossy() }
         cmd.stderr = .Inherit
         let child = std.sys.spawn_stdin(cmd)?
         try {

@@ -3,7 +3,7 @@ namespace promptcat
 priv fn filter_fixture(root: str, files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
     for item in files {
         let path = std.path.join(root, item.0)
-        if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+        if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
         std.sys.write_text(path, item.1)?
     }
 }
@@ -70,15 +70,23 @@ test "archive checks complete file for private keys, media, invalid UTF-8 and NU
 
 test "archive skips links to files, directories and standalone ignore rules" {
     provide { std.sys.Host } {
-        let temp = std.r#test.TempDir.new()?
-        defer temp.close()?
-        let root = temp.path()
-        filter_fixture(root, [("folder/readme", "source"), ("rules", "folder/\n")])?
-        std.sys.Fs.symlink("rules", temp.join(".gitignore")?)?
-        std.sys.Fs.symlink("folder", temp.join("alias")?)?
-        std.sys.Fs.symlink("folder/readme", temp.join("copy")?)?
-        let result = select_archive(root, "", Options { patterns: ["**"] })?
-        assert result.files == ["folder/readme", "rules"]
-        for path in [".gitignore", "alias", "copy"] { assert skipped_for(result, path, "symlink") }
+        // Blood's Windows host layer cannot create symlinks (ENOSYS).
+        if std.os.target() is .Windows {
+            provide { std.sys.MemFs } { check_archive_links("/project")? }
+        } else {
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close()?
+            check_archive_links(temp.path())?
+        }
     }
+}
+
+priv fn check_archive_links(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    filter_fixture(root, [("folder/readme", "source"), ("rules", "folder/\n")])?
+    std.sys.Fs.symlink("rules", "$root/.gitignore")?
+    std.sys.Fs.symlink("folder", "$root/alias")?
+    std.sys.Fs.symlink("folder/readme", "$root/copy")?
+    let result = select_archive(root, "", Options { patterns: ["**"] })?
+    assert result.files == ["folder/readme", "rules"]
+    for path in [".gitignore", "alias", "copy"] { assert skipped_for(result, path, "symlink") }
 }

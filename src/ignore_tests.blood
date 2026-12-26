@@ -22,11 +22,21 @@ priv fn ignore_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError }
         (".gitignore", "*.tmp\n!keep.tmp\nblocked/\n!blocked/keep.txt\nopen/*\n!open/keep\n/root.txt\n**/glob.txt\n\\#literal\n\\!literal\nspace\\ \nname?.txt\npart[ab].txt\ncache/**/test[[:digit:]].dat\n"),
         ("main.go", "main"), ("drop.tmp", "ignored"), ("keep.tmp", "kept"), ("blocked/keep.txt", "blocked"),
         ("open/keep", "kept"), ("open/drop", "ignored"), ("root.txt", "ignored"), ("nested/root.txt", "kept"),
-        ("nested/glob.txt", "ignored"), ("#literal", "ignored"), ("!literal", "ignored"), ("space ", "ignored"),
+        ("nested/glob.txt", "ignored"), ("#literal", "ignored"), ("!literal", "ignored"),
         ("name1.txt", "ignored"), ("parta.txt", "ignored"), ("partc.txt", "kept"), ("nested/keep.tmp", "kept"),
         ("nested/.gitignore", "!keep.tmp\nnested-only\n"), ("nested/nested-only", "ignored"), ("nested/other.tmp", "ignored"),
         ("cache/test4.dat", "ignored"), ("cache/sub/dir/test2.dat", "ignored"), ("cache/testA.dat", "kept"),
     ])?
+    // Win32 strips trailing spaces from filenames.
+    if !(std.os.target() is .Windows) { filter_fixture(root, [("space ", "ignored")])? }
+}
+
+test "quoted trailing space is significant in an ignore rule" {
+    let line = "space\\ "
+    let rules: Vec<IgnoreRule> = []
+    if parse_ignore_rule(line, 0, line.len(), 0) is .Some(rule) { rules.push(move rule) }
+    assert standalone_ignored(rules, "space ", "space ", false)
+    assert !standalone_ignored(rules, "space", "space", false)
 }
 
 test "standalone ignore rules work without Git and cannot re-enter blocked parents" {
@@ -39,7 +49,8 @@ test "standalone ignore rules work without Git and cannot re-enter blocked paren
         for path in ["main.go", "keep.tmp", "nested/keep.tmp", "nested/root.txt", "partc.txt", "open/keep", "cache/testA.dat"] {
             assert result.files.contains(path)
         }
-        for path in ["drop.tmp", "blocked/keep.txt", "open/drop", "root.txt", "nested/glob.txt", "#literal", "!literal", "space ",
+        if !(std.os.target() is .Windows) { assert skipped_for(result, "space ", "gitignore") }
+        for path in ["drop.tmp", "blocked/keep.txt", "open/drop", "root.txt", "nested/glob.txt", "#literal", "!literal",
                      "name1.txt", "parta.txt", "nested/nested-only", "nested/other.tmp", "cache/test4.dat", "cache/sub/dir/test2.dat"] {
             assert skipped_for(result, path, "gitignore")
         }

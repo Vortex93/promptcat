@@ -150,12 +150,22 @@ struct AiRoot {
     files: Map<str, str> = Map.new()
 }
 
+priv fn ai_prefix(directory: str, top: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    if top == directory { return "" }
+    // Git may expand a Windows short path or resolve a symlink in the root.
+    // Never interpret a failed prefix lookup as permission to diff at the root.
+    let output = std.sys.Process.run_status(ai_git_command(directory, ["rev-parse", "--show-prefix"]))?
+    if !(output.status is .Code(0)) { fail Problem { message: "git rev-parse --show-prefix: ${output.stderr.trim()}" } }
+    output.stdout.strip_suffix("\n") ?? move output.stdout
+}
+
 // Cache the closest worktree for each selected directory. A .git file is as
 // significant as a directory: it may identify a linked worktree or submodule.
-fn ai_roots(root: str, files: Vec<str>) -> Vec<AiRoot> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn ai_roots(root: str, files: Vec<str>) -> Vec<AiRoot> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
     let roots: Vec<AiRoot> = []
     let owners = Map.new<str, Option<u64>>()
     let top = ai_query(root, ["rev-parse", "--show-toplevel"])
+    let outer_prefix = if top.is_empty() { "" } else { ai_prefix(root, top)? }
     let outer: Option<u64> = .None
     if !top.is_empty() {
         outer = .Some(0)
@@ -177,7 +187,7 @@ fn ai_roots(root: str, files: Vec<str>) -> Vec<AiRoot> needs { std.sys.Fs, std.s
                 let directory = std.path.join(root, prefix)
                 if std.sys.Fs.exists("$directory/.git")? {
                     let worktree = ai_query(directory, ["rev-parse", "--show-toplevel"])
-                    if worktree == directory {
+                    if !worktree.is_empty() && ai_prefix(directory, worktree)?.is_empty() {
                         owner = .Some(roots.len())
                         roots.push(AiRoot { directory: move worktree, path: relative.clone() })
                     }
@@ -187,7 +197,9 @@ fn ai_roots(root: str, files: Vec<str>) -> Vec<AiRoot> needs { std.sys.Fs, std.s
             start = slash + 1
         }
         if owner is .Some(index) {
-            let key = std.path.relative(roots[index].directory, std.path.join(root, path))
+            let repo = roots[index]
+            let key = if repo.path == "." { std.path.join(outer_prefix, path) }
+                else { path[repo.path.len() + 1..].clone() }
             roots[index].files.insert(move key, move path)
         }
     }
