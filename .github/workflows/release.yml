@@ -50,7 +50,12 @@ jobs:
           mkdir -p "$STAGING_DIR"
 
           printf 'namespace promptcat\nconst VERSION: str = "%s"\nconst BUILD_DATE: str = "%s"\n' "$VERSION" "$BUILD_DATE" > src/version.blood
-          BLOOD_CPU=generic blood build --release --target '${{ matrix.target }}' -o "$STAGING_DIR/$BINARY_NAME"
+          # Intel Mach-O requires Blood's relative symbol references in one object.
+          flags=(--release --target '${{ matrix.target }}')
+          if [ '${{ matrix.target }}' = macos-x64 ]; then
+            flags+=(--lto full)
+          fi
+          BLOOD_CPU=generic blood build "${flags[@]}" -o "$STAGING_DIR/$BINARY_NAME"
 
           cp README.md LICENSE "$STAGING_DIR/"
 
